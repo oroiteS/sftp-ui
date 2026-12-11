@@ -205,6 +205,48 @@
 - `params`: `{"requestId": "req-042"}`
 - `result`: `{"cancelled": true}`
 
+#### `system.setDiagnostics`
+
+开启或关闭后端 SSH/SFTP 诊断与错误日志写入（按 `YYYY-MM-DD.log` 切分，严禁记录密码或私钥口令）。
+
+- `params`: `{"enabled": true, "logDir": "/Users/syn/Library/Logs/SFTPUI"}`
+- `result`: `{"enabled": true, "logDir": "/Users/syn/Library/Logs/SFTPUI"}`
+
+#### `system.listLogs`
+
+列举诊断日志目录中按日期倒序排列的日志文件摘要。
+
+- `params`: `{"logDir": "/Users/syn/Library/Logs/SFTPUI"}`
+- `result`:
+
+```json
+{
+  "logDir": "/Users/syn/Library/Logs/SFTPUI",
+  "files": [
+    {
+      "date": "2026-12-11",
+      "path": "/Users/syn/Library/Logs/SFTPUI/2026-12-11.log",
+      "size": 1618,
+      "entryCount": 5
+    }
+  ]
+}
+```
+
+#### `system.readLog`
+
+读取单个诊断日志文件末尾内容。
+
+- `params`: `{"path": "/Users/syn/Library/Logs/SFTPUI/2026-12-11.log", "maxBytes": 65536}`
+- `result`: `{"path": "/Users/syn/Library/Logs/SFTPUI/2026-12-11.log", "content": "...", "truncated": false}`
+
+#### `system.clearLogs`
+
+清空诊断日志目录中的所有 `.log` 文件。
+
+- `params`: `{"logDir": "/Users/syn/Library/Logs/SFTPUI"}`
+- `result`: `{"removedCount": 3}`
+
 ---
 
 ### 4.2 SSH 配置与连接池
@@ -296,6 +338,13 @@
 
 - `params`: `{"connectionId": "conn-1"}`
 - `result`: `{"connected": true, "latencyMs": 18}`
+
+#### `ssh.setPoolOptions`
+
+设置共享 SSH 连接在引用归零（最后一个使用它的标签页关闭）后的保活宽限时间。
+
+- `params`: `{"keepAliveIdleSec": 300}`（`0` 表示引用归零立即断开；范围 `0` ~ `3600`）
+- `result`: `{"keepAliveIdleSec": 300}`
 
 ---
 
@@ -416,6 +465,30 @@
 
 - `params`: `{"uploadBytesPerSec": 1048576, "downloadBytesPerSec": 0}`
 - `result`: `{"uploadBytesPerSec": 1048576, "downloadBytesPerSec": 0}`
+
+#### `transfer.setOptions`
+
+实时配置后端传输引擎并发数、跳过未改文件与 `tar` 打包压缩传输选项。
+
+- `params`:
+
+```json
+{
+  "maxConcurrentFiles": 4,
+  "skipUnchanged": false,
+  "mtimeToleranceSec": 2,
+  "compressFolderUpload": false,
+  "archiveFolderDownload": false
+}
+```
+
+- 字段说明：
+  - `maxConcurrentFiles`：单任务文件并发数（范围 `1` ~ `12`，默认 `4`）。
+  - `skipUnchanged`：当目标文件已存在且大小一致、修改时间差不超过 `mtimeToleranceSec` 秒时，直接跳过该文件（状态置为 `skipped`），不触发冲突弹窗。
+  - `mtimeToleranceSec`：跳过未改文件的时间容差（秒，默认 `2`）。
+  - `compressFolderUpload`：开启后上传目录尝试通过本地 `tar.gz` 流式打包并经 SSH exec 远端解压；远端无 `tar` 或禁止 shell exec 或目标目录已存在需合并冲突时，自动静默回退普通 SFTP 逐文件上传。
+  - `archiveFolderDownload`：开启后下载目录尝试通过远端 `tar -czf -` 流式传回本地解压还原（严格校验路径防 `../` 穿越）；远端不支持或需要逐文件冲突决策时，自动静默回退普通 SFTP 逐文件下载。
+- `result`: 回显当前生效的完整 `TransferOptions` 对象（同 `params` 结构）。
 
 ---
 

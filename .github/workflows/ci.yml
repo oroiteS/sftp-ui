@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test:
+    runs-on: macos-15
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Show toolchain versions
+        run: |
+          go version
+          swift --version
+
+      - name: Backend vet and tests
+        working-directory: backend
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Build sftp-core helper for live integration tests
+        working-directory: backend
+        run: |
+          mkdir -p bin
+          CGO_ENABLED=0 go build -o bin/sftp-core ./cmd/sftp-core
+
+      - name: Frontend build and tests
+        working-directory: frontend
+        run: |
+          swift build
+          swift test

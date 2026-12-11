@@ -45,9 +45,32 @@
 - 支持对上传与下载分别设置带宽上限，并可在传输进行中实时调整限速。
 - 多任务并发传输时共享总带宽池，避免占满本地或服务器网络。
 
+## 安装（Homebrew）
+
+支持 macOS 15 Sequoia 及以上版本（Universal 通用包，原生支持 Apple Silicon 与 Intel）：
+
+```bash
+brew install --cask oroiteS/tap/sftp-ui
+xattr -dr com.apple.quarantine /Applications/SFTPUI.app
+```
+
+> [!NOTE]
+> 应用当前采用 ad-hoc 本地签名、未经过 Apple 公证，安装后首次打开前请执行一次上面的 `xattr` 命令以移除 Gatekeeper 隔离标记（`-dr` 会同时处理内置的 `sftp-core` 引擎）。
+
+### 从源码构建与打包
+
+```bash
+# 本地构建并组装 dist/SFTPUI.app
+./scripts/package.sh
+
+# 构建 Universal (arm64 + x86_64) 应用并生成 DMG 与 SHA-256 校验文件
+VERSION=0.1.0 ./scripts/package.sh --dmg --universal
+```
+
 ## 文档索引
 
 - [产品需求规格](./docs/requirements.md)
+- [设置系统设计规格](./docs/settings.md)
 - [系统架构设计](./docs/architecture.md)
 - [前后端通信协议](./docs/protocol.md)
 - [分阶段开发路线](./docs/roadmap.md)

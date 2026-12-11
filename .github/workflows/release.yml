@@ -1,0 +1,106 @@
+name: Release macOS Universal DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Resolve release tag and version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          if [[ -z "$TAG" || -z "$VERSION" ]]; then
+            echo "Error: invalid tag '$TAG'" >&2
+            exit 1
+          fi
+          echo "TAG_NAME=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Publishing tag=$TAG version=$VERSION"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG_NAME }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          go version
+          swift --version
+          xcodebuild -version
+
+      - name: Run Go backend vet and tests
+        working-directory: backend
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Run Swift frontend tests against live sftp-core
+        run: |
+          (cd backend && mkdir -p bin && CGO_ENABLED=0 go build -o bin/sftp-core ./cmd/sftp-core)
+          (cd frontend && swift test)
+
+      - name: Build Universal SFTPUI.app and DMG
+        run: |
+          VERSION="${VERSION}" ./scripts/package.sh --dmg --universal
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DMG="dist/SFTPUI-${VERSION}.dmg"
+          SHA_FILE="dist/SFTPUI-${VERSION}.dmg.sha256"
+          SHA256="$(awk '{print $1}' "$SHA_FILE")"
+
+          NOTES="$(cat <<EOF
+          ## Homebrew 安装
+
+          \`\`\`bash
+          brew install --cask oroiteS/tap/sftp-ui
+          xattr -dr com.apple.quarantine /Applications/SFTPUI.app
+          \`\`\`
+
+          > 应用采用 ad-hoc 本地签名、未经过 Apple 公证；安装后首次打开前请执行一次 \`xattr -dr com.apple.quarantine /Applications/SFTPUI.app\` 移除隔离标记（\`-dr\` 会同时处理内置的 \`sftp-core\`）。
+
+          - **平台要求**：macOS 15 Sequoia 及以上（Universal 通用包：Apple Silicon + Intel）
+          - **SHA-256**：\`${SHA256}\`
+          EOF
+          )"
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" "$DMG" "$SHA_FILE" --clobber
+            gh release edit "${TAG_NAME}" --title "SFTP UI ${TAG_NAME}" --notes "$NOTES"
+          else
+            gh release create "${TAG_NAME}" "$DMG" "$SHA_FILE" \
+              --title "SFTP UI ${TAG_NAME}" \
+              --generate-notes \
+              --notes "$NOTES"
+          fi

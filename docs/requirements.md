@@ -36,9 +36,9 @@
 
 | 编号 | 需求描述 | 优先级 |
 | --- | --- | --- |
-| FR-02.1 | 自动扫描并读取本机 `~/.ssh/config`（兼容 `Include` 指令），在侧边栏展示具名 `Host` 列表。 | P0 |
-| FR-02.2 | 支持直接输入或选择 `~/.ssh/config` 中的 **Host 别名**一键登录，完整继承 `HostName`、`User`、`Port`、`IdentityFile`、`ProxyJump`、`ForwardAgent` 等 OpenSSH 解析参数。 | P0 |
-| FR-02.3 | 支持在界面中新增、编辑、删除自定义 SSH 主机配置（主机地址、端口、用户名、认证方式、默认本机目录、默认远程目录、备注等）。 | P0 |
+| FR-02.1 | 后台只读读取本机 `~/.ssh/config`（兼容 `Include` 指令），将其作为别名解析数据源，**不在侧边栏自动平铺全部 `~/.ssh/config` 杂项**。 | P0 |
+| FR-02.2 | 支持在快捷连接框或新建主机中直接输入 `~/.ssh/config` 中的 **Host 别名**一键登录，完整继承 `HostName`、`User`、`Port`、`IdentityFile`、`ProxyJump`、`ForwardAgent` 等 OpenSSH 解析参数。 | P0 |
+| FR-02.3 | 侧边栏仅展示用户自行添加与维护的 **Hosts** 列表，支持新增（支持填写 `~/.ssh/config` 别名或完整连接信息）、编辑、删除；删除仅移除应用自身保存的记录与 Keychain 凭据，**严禁修改 `~/.ssh/config`**。 | P0 |
 | FR-02.4 | 支持私钥文件、`ssh-agent` 与密码认证；密码与私钥口令存储于 **macOS Keychain**，禁止明文写入磁盘。 | P0 |
 | FR-02.5 | 首次连接未知主机或主机指纹变更时，弹窗展示指纹并要求用户确认（同步维护 `~/.ssh/known_hosts`）。 | P1 |
 
