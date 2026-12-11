@@ -1557,9 +1557,11 @@ public final class AppStore {
         return .system(size: resolvedSize, weight: weight, design: .monospaced)
     }
 
-    /// Records a host connection into `recentHosts`, deduplicating by `hostKey` and capping at 5 entries.
+    /// Records a host connection into `recentHosts`, deduplicating by `hostKey` or identical endpoint and capping at 5 entries.
     public func recordRecentHost(hostKey: String, displayName: String, endpoint: String) {
-        recentHosts.removeAll { $0.hostKey == hostKey }
+        recentHosts.removeAll {
+            $0.hostKey == hostKey || ($0.displayName == displayName && $0.endpoint == endpoint)
+        }
         recentHosts.insert(
             RecentHostEntry(hostKey: hostKey, displayName: displayName, endpoint: endpoint),
             at: 0

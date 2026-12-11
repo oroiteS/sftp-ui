@@ -27,6 +27,7 @@ done
 mkdir -p "$DIST_DIR" "$ROOT_DIR/backend/bin"
 
 echo "==> Building Go core engine (sftp-core v${VERSION})"
+rm -f "$ROOT_DIR/backend/bin/sftp-core" "$ROOT_DIR/backend/bin/sftp-core-arm64" "$ROOT_DIR/backend/bin/sftp-core-amd64"
 GO_LDFLAGS="-s -w -X sftp-ui/backend/internal/rpc.CoreVersion=${VERSION}"
 if [[ "$BUILD_UNIVERSAL" == "1" ]]; then
   (cd "$ROOT_DIR/backend" && GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="$GO_LDFLAGS" -o "$ROOT_DIR/backend/bin/sftp-core-arm64" ./cmd/sftp-core)
