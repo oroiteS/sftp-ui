@@ -1,0 +1,34 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# Swift / Xcode / SwiftPM
+frontend/.build/
+frontend/.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+*.xcuserstate
+
+# Go
+backend/bin/
+backend/sftp-core
+*.test
+*.out
+coverage.*
+
+# Build & Release artifacts
+dist/
+build/
+*.app/
+*.dmg
+*.pkg
+
+# IDE & Editor
+.idea/
+.vscode/
+*.swp
+*.swo
