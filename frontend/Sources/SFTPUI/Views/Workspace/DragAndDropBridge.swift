@@ -3,8 +3,8 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Serialized payload for in-app bidirectional drag-and-drop between Local and Remote panes.
-public struct PaneDragPayload: Codable, Sendable {
+/// Snapshot of the selection at the start of a pane drag.
+public struct PaneDragPayload: Sendable {
     public var sourceTabId: UUID
     public var sourceSide: PaneSide
     public var entries: [FileEntry]
@@ -16,20 +16,9 @@ public struct PaneDragPayload: Codable, Sendable {
         self.entries = entries
     }
 
-    /// Token prefix embedded in standard `UTType.utf8PlainText` drag items so macOS never rejects unregistered custom UTIs.
+    /// Only AppKit reads this private type; no exported document type or plain text is needed.
     public static let tokenPrefix = "sftpui-drag:"
-    public static let utType = UTType.utf8PlainText
-    public static let pasteboardType = NSPasteboard.PasteboardType.string
-
-    /// Encodes the payload as JSON data for fallback or tests.
-    public func encodedData() -> Data? {
-        try? JSONEncoder().encode(self)
-    }
-
-    /// Decodes a `PaneDragPayload` from JSON data.
-    public static func decode(from data: Data) -> PaneDragPayload? {
-        try? JSONDecoder().decode(PaneDragPayload.self, from: data)
-    }
+    public static let pasteboardType = NSPasteboard.PasteboardType("com.sftpui.pane-drag")
 }
 
 /// Thread-safe in-memory registry mapping lightweight drag tokens to full `PaneDragPayload` objects.
@@ -43,9 +32,6 @@ public final class InAppDragRegistry {
 
     /// Registers a drag payload and returns a `sftpui-drag:<uuid>` token string.
     public func register(_ payload: PaneDragPayload) -> String {
-        if payloads.count > 32 {
-            payloads.removeAll()
-        }
         let token = "\(PaneDragPayload.tokenPrefix)\(UUID().uuidString)"
         payloads[token] = payload
         return token
@@ -55,6 +41,11 @@ public final class InAppDragRegistry {
     public func resolve(_ token: String) -> PaneDragPayload? {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         return payloads[trimmed]
+    }
+
+    /// Invalidates the snapshot even when the user cancels the drag.
+    func unregister(_ token: String) {
+        payloads.removeValue(forKey: token)
     }
 }
 
@@ -198,7 +189,8 @@ public final class FileRowInteractionNSView: NSView, NSDraggingSource {
     public var remoteFinderDownloadHandler: (@Sendable (FileEntry, URL, String) async throws -> Void)?
 
     private var mouseDownLocation: NSPoint?
-    private var didStartDrag: Bool = false
+    private var deferSelection = false
+    private var dragToken: String?
     private var activeDelegates: [RemoteFilePromiseDelegate] = []
 
     /// Prevents AppKit from converting Control+Left-Click into a context menu so Control multi-select works cleanly.
@@ -212,36 +204,47 @@ public final class FileRowInteractionNSView: NSView, NSDraggingSource {
     /// Handles left-click selection with Command, Control, and Shift modifiers plus native zero-delay double-click.
     public override func mouseDown(with event: NSEvent) {
         mouseDownLocation = convert(event.locationInWindow, from: nil)
-        didStartDrag = false
+        deferSelection = false
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isToggle = flags.contains(.command) || flags.contains(.control)
         let isShift = flags.contains(.shift)
 
         if event.clickCount == 2 && !isToggle && !isShift {
+            mouseDownLocation = nil
             onSelect?(false, false)
             onDoubleClick?()
             return
         }
 
-        onSelect?(isToggle, isShift)
+        // A click collapses a multi-selection, but a drag must keep the entire selection.
+        deferSelection = !isToggle && !isShift && (dragEntriesProvider?().count ?? 0) > 1
+        if !deferSelection { onSelect?(isToggle, isShift) }
     }
 
     /// Starts an AppKit dragging session once the pointer moves past the drag threshold.
     public override func mouseDragged(with event: NSEvent) {
-        guard !didStartDrag, let start = mouseDownLocation else { return }
+        guard let start = mouseDownLocation else { return }
         let current = convert(event.locationInWindow, from: nil)
         let distance = hypot(current.x - start.x, current.y - start.y)
         guard distance >= 4 else { return }
 
-        didStartDrag = true
+        mouseDownLocation = nil
+        deferSelection = false
         beginRowDragSession(with: event)
     }
 
     /// Clears transient pointer state on mouse release.
     public override func mouseUp(with event: NSEvent) {
         mouseDownLocation = nil
-        didStartDrag = false
+        if deferSelection { onSelect?(false, false) }
+        deferSelection = false
+    }
+
+    /// Releases the internal selection after AppKit has delivered or cancelled the drop.
+    public func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        if let dragToken { InAppDragRegistry.shared.unregister(dragToken) }
+        dragToken = nil
     }
 
     /// Initiates an `NSDraggingSession` carrying an in-app drag token (and `NSFilePromiseProvider` for remote drag-out to Finder).
@@ -251,12 +254,13 @@ public final class FileRowInteractionNSView: NSView, NSDraggingSource {
 
         let payload = PaneDragPayload(sourceTabId: tabId, sourceSide: side, entries: entries)
         let token = InAppDragRegistry.shared.register(payload)
+        dragToken = token
 
         var draggingItems: [NSDraggingItem] = []
         activeDelegates.removeAll()
 
         let tokenPasteboardItem = NSPasteboardItem()
-        tokenPasteboardItem.setString(token, forType: .string)
+        tokenPasteboardItem.setString(token, forType: PaneDragPayload.pasteboardType)
         let primaryItem = NSDraggingItem(pasteboardWriter: tokenPasteboardItem)
         let badgeImage = makeDragBadgeImage(entries: entries)
         let localPoint = convert(event.locationInWindow, from: nil)
@@ -321,55 +325,105 @@ public final class FileRowInteractionNSView: NSView, NSDraggingSource {
     }
 }
 
-/// Helper for decoding drop `NSItemProvider`s into either in-app pane payloads or local Finder URLs.
-@MainActor
-public enum DropPayloadExtractor {
-    /// Extracts an in-app `PaneDragPayload` or local Finder `URL` list from dropped providers.
-    public static func extract(
-        providers: [NSItemProvider]
-    ) async -> (panePayload: PaneDragPayload?, finderURLs: [URL]) {
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier) {
-                if let text = await loadString(provider: provider, typeIdentifier: UTType.utf8PlainText.identifier) {
-                    if let payload = InAppDragRegistry.shared.resolve(text) {
-                        return (payload, [])
-                    }
-                    if let data = text.data(using: .utf8), let payload = PaneDragPayload.decode(from: data) {
-                        return (payload, [])
-                    }
-                }
-            }
-            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-                if let text = await loadString(provider: provider, typeIdentifier: UTType.plainText.identifier) {
-                    if let payload = InAppDragRegistry.shared.resolve(text) {
-                        return (payload, [])
-                    }
-                }
-            }
-        }
+/// A validated transfer independent of the lifetime of the AppKit dragging session.
+enum PaneDrop: Equatable {
+    case upload([URL])
+    case download([FileEntry])
 
-        var urls: [URL] = []
-        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            if let data = await loadData(provider: provider, typeIdentifier: UTType.fileURL.identifier),
-               let url = URL(dataRepresentation: data, relativeTo: nil) {
-                urls.append(url)
-            }
-        }
-        return (nil, urls)
+    /// Check the selection without rebuilding all file URLs on every mouse movement.
+    @MainActor
+    static func selection(_ board: NSPasteboard, tabId: UUID, side: PaneSide) -> [FileEntry]? {
+        guard let token = board.string(forType: PaneDragPayload.pasteboardType),
+              let payload = InAppDragRegistry.shared.resolve(token),
+              payload.sourceTabId == tabId, payload.sourceSide != side, !payload.entries.isEmpty
+        else { return nil }
+        return payload.entries
     }
 
-    /// Loads UTF-8 text asynchronously from an `NSItemProvider`.
-    private static func loadString(provider: NSItemProvider, typeIdentifier: String) async -> String? {
-        guard let data = await loadData(provider: provider, typeIdentifier: typeIdentifier) else { return nil }
-        return String(data: data, encoding: .utf8)
+    /// Resolve internal drags before looking for Finder URLs, never reading file promises as uploads.
+    @MainActor
+    static func read(_ board: NSPasteboard, tabId: UUID, side: PaneSide) -> PaneDrop? {
+        if board.availableType(from: [PaneDragPayload.pasteboardType]) != nil {
+            guard let entries = selection(board, tabId: tabId, side: side) else { return nil }
+            return side == .local ? .download(entries) : .upload(entries.map { URL(fileURLWithPath: $0.path, isDirectory: $0.isDir) })
+        }
+        guard side == .remote,
+              let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !urls.isEmpty else { return nil }
+        return .upload(urls)
+    }
+}
+
+/// One native destination per pane covers both scroll views, their rows and the empty background.
+struct PaneDropTarget: NSViewRepresentable {
+    let pane: FilePaneView
+
+    /// Register the destination on an ancestor so normal row interaction stays intact.
+    func makeNSView(context: Context) -> PaneDropHost {
+        let host = PaneDropHost(rootView: pane)
+        host.sizingOptions = []
+        host.registerForDraggedTypes([PaneDragPayload.pasteboardType, .fileURL])
+        return host
     }
 
-    /// Loads raw `Data` asynchronously from an `NSItemProvider`.
-    private static func loadData(provider: NSItemProvider, typeIdentifier: String) async -> Data? {
-        await withCheckedContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
-                continuation.resume(returning: data)
-            }
+    /// Keep the hosted pane in sync when the active tab changes.
+    func updateNSView(_ host: PaneDropHost, context: Context) {
+        guard host.rootView.tab !== pane.tab || host.rootView.store !== pane.store || host.rootView.side != pane.side else { return }
+        host.rootView = pane
+    }
+}
+
+/// Receives AppKit drops synchronously before the source releases its pasteboard data.
+final class PaneDropHost: NSHostingView<FilePaneView> {
+    /// Use a folder only if the pointer hits its actual visible row, including after scrolling.
+    private func folder(at point: NSPoint) -> String? {
+        guard let parent = superview,
+              let row = hitTest(parent.convert(point, from: nil)) as? FileRowInteractionNSView,
+              let entry = row.entry, entry.isDir else { return nil }
+        return entry.path
+    }
+
+    /// Check only type availability for Finder drags; load URLs once on release.
+    private func accepts(_ sender: any NSDraggingInfo) -> Bool {
+        guard rootView.tab.isConnected, sender.draggingSourceOperationMask.contains(.copy) else { return false }
+        let board = sender.draggingPasteboard
+        if board.availableType(from: [PaneDragPayload.pasteboardType]) != nil {
+            return PaneDrop.selection(board, tabId: rootView.tab.id, side: rootView.side) != nil
         }
+        return rootView.side == .remote && board.availableType(from: [.fileURL]) != nil
+    }
+
+    /// Highlight the initial target even before the pointer moves.
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+
+    /// Restrict hover feedback to supported transfers in the connected workspace.
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let valid = accepts(sender)
+        rootView.hover.isTargeted = valid
+        rootView.hover.folder = valid ? folder(at: sender.draggingLocation) : nil
+        return valid ? .copy : []
+    }
+
+    /// Clear highlights when moving to another pane or cancelling the drag.
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        rootView.hover.isTargeted = false
+        rootView.hover.folder = nil
+    }
+
+    /// AppKit asks for final acceptance before handing over the pasteboard.
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        accepts(sender)
+    }
+
+    /// Capture both the destination and the selection while the drag is still live.
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        defer { draggingExited(sender) }
+        guard rootView.tab.isConnected, sender.draggingSourceOperationMask.contains(.copy),
+              let drop = PaneDrop.read(sender.draggingPasteboard, tabId: rootView.tab.id, side: rootView.side)
+        else { return false }
+        rootView.handleDrop(drop, folder: folder(at: sender.draggingLocation))
+        return true
     }
 }

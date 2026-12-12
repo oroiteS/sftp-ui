@@ -1,6 +1,12 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
+
+/// Shared between the AppKit destination and the SwiftUI row highlights.
+@MainActor @Observable
+final class PaneDropHover {
+    var isTargeted = false
+    var folder: String?
+}
 
 /// Reusable local or remote file browser pane with breadcrumbs, filtering, sorting, context menus, and drag-and-drop.
 public struct FilePaneView: View {
@@ -8,8 +14,7 @@ public struct FilePaneView: View {
     @Bindable public var tab: WorkspaceTabState
     public let side: PaneSide
 
-    @State private var isDropTargeted: Bool = false
-    @State private var hoveredDropFolderPath: String?
+    let hover = PaneDropHover()
 
     @AppStorage private var customNameWidth: Double
     @AppStorage private var customSizeWidth: Double
@@ -83,17 +88,12 @@ public struct FilePaneView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 4)
                 .strokeBorder(
-                    isDropTargeted ? Color.accentColor : Color.clear,
-                    lineWidth: isDropTargeted ? 2.5 : 0
+                    hover.isTargeted ? Color.accentColor : Color.clear,
+                    lineWidth: hover.isTargeted ? 2.5 : 0
                 )
                 .padding(2)
+                .allowsHitTesting(false)
         )
-        .onDrop(
-            of: [UTType.utf8PlainText, UTType.plainText, UTType.fileURL],
-            isTargeted: $isDropTargeted
-        ) { providers in
-            handleDrop(providers: providers, targetDirectory: currentPath)
-        }
     }
 
     // MARK: - Header
@@ -348,7 +348,7 @@ public struct FilePaneView: View {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
                         ForEach(entries) { entry in
-                            fileRowContainer(entry, layout: layout)
+                            fileRowBody(entry, layout: layout)
                             Divider().opacity(0.35)
                         }
                     }
@@ -366,31 +366,10 @@ public struct FilePaneView: View {
         }
     }
 
-    /// Attaches folder-only `.onDrop` so non-folder rows never swallow drops intended for the current directory.
-    @ViewBuilder
-    private func fileRowContainer(_ entry: FileEntry, layout: FilePaneColumnLayout) -> some View {
-        if entry.isDir {
-            fileRowBody(entry, layout: layout)
-                .onDrop(
-                    of: [UTType.utf8PlainText, UTType.plainText, UTType.fileURL],
-                    isTargeted: Binding(
-                        get: { hoveredDropFolderPath == entry.path },
-                        set: { targeted in
-                            hoveredDropFolderPath = targeted ? entry.path : (hoveredDropFolderPath == entry.path ? nil : hoveredDropFolderPath)
-                        }
-                    )
-                ) { providers in
-                    handleDrop(providers: providers, targetDirectory: entry.path)
-                }
-        } else {
-            fileRowBody(entry, layout: layout)
-        }
-    }
-
     /// Renders a single file/folder row with Finder-style hidden translucency, multi-select, drag, and context menu.
     private func fileRowBody(_ entry: FileEntry, layout: FilePaneColumnLayout) -> some View {
         let selected = currentSelection.contains(entry.path)
-        let isHoveredFolder = entry.isDir && hoveredDropFolderPath == entry.path
+        let isHoveredFolder = entry.isDir && hover.folder == entry.path
         let contentOpacity: Double = entry.isHidden ? (selected ? 0.68 : 0.50) : 1.0
         let gutter = FilePaneColumnLayout.handleWidth
 
@@ -804,26 +783,18 @@ public struct FilePaneView: View {
         effectiveContextTargets(for: entry)
     }
 
-    /// Processes incoming drops from the opposite pane or from macOS Finder.
-    private func handleDrop(providers: [NSItemProvider], targetDirectory: String) -> Bool {
-        guard !providers.isEmpty else { return false }
-        Task { @MainActor in
-            let extracted = await DropPayloadExtractor.extract(providers: providers)
-            if let payload = extracted.panePayload {
-                if payload.sourceSide == .local && side == .remote {
-                    let urls = payload.entries.map { URL(fileURLWithPath: $0.path) }
-                    store.transferStore.isDrawerExpanded = true
-                    await store.enqueueUpload(localURLs: urls, toRemoteDirectory: targetDirectory, in: tab)
-                } else if payload.sourceSide == .remote && side == .local {
-                    store.transferStore.isDrawerExpanded = true
-                    await store.enqueueDownload(remoteEntries: payload.entries, toLocalDirectory: targetDirectory, in: tab)
-                }
-            } else if !extracted.finderURLs.isEmpty && side == .remote {
-                store.transferStore.isDrawerExpanded = true
-                await store.enqueueUpload(localURLs: extracted.finderURLs, toRemoteDirectory: targetDirectory, in: tab)
+    /// Freeze the destination before dispatching to the asynchronous transfer queue.
+    func handleDrop(_ drop: PaneDrop, folder: String?) {
+        let targetDirectory = folder ?? currentPath
+        Task { @MainActor [store, tab, connectionId = tab.connectionId] in
+            guard tab.isConnected, tab.connectionId == connectionId else { return }
+            switch drop {
+            case .upload(let urls):
+                await store.enqueueUpload(localURLs: urls, toRemoteDirectory: targetDirectory, in: tab)
+            case .download(let entries):
+                await store.enqueueDownload(remoteEntries: entries, toLocalDirectory: targetDirectory, in: tab)
             }
         }
-        return true
     }
 
     /// Opens the New File sheet for this pane.

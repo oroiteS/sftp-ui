@@ -18,9 +18,9 @@ public struct DualPaneWorkspaceView: View {
                 DiffCompareView(store: store, tab: tab)
             } else {
                 HSplitView {
-                    FilePaneView(store: store, tab: tab, side: .local)
+                    PaneDropTarget(pane: FilePaneView(store: store, tab: tab, side: .local))
                         .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
-                    FilePaneView(store: store, tab: tab, side: .remote)
+                    PaneDropTarget(pane: FilePaneView(store: store, tab: tab, side: .remote))
                         .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
