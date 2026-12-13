@@ -30,3 +30,46 @@ func TestIncludesAndFallback(t *testing.T) {
 		t.Fatal(h, e)
 	}
 }
+
+// TestProxyCommandParsing verifies raw argument preservation and first-match-wins with ProxyCommand none.
+func TestProxyCommandParsing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	base := filepath.Join(home, ".ssh")
+	if e := os.MkdirAll(base, 0700); e != nil {
+		t.Fatal(e)
+	}
+	cfg := `
+Host direct
+  HostName 10.0.0.2
+  ProxyCommand none
+
+Host lab
+  HostName 10.110.2.49
+  Port 11117
+  ProxyCommand /usr/bin/nc -X 5 -x 127.0.0.1:11080 %h %p
+
+Host quoted
+  HostName example.com
+  ProxyCommand sh -c "nc -X 5 -x 127.0.0.1:11080 %h %p"
+
+Host *
+  ProxyCommand /usr/bin/nc -X connect -x 127.0.0.1:7890 %h %p
+`
+	if e := os.WriteFile(filepath.Join(base, "config"), []byte(cfg), 0600); e != nil {
+		t.Fatal(e)
+	}
+	lab, e := Resolve(context.Background(), "lab")
+	if e != nil || lab.ProxyCommand != "/usr/bin/nc -X 5 -x 127.0.0.1:11080 %h %p" {
+		t.Fatalf("unexpected lab proxyCommand: %+v err=%v", lab, e)
+	}
+	direct, e := Resolve(context.Background(), "direct")
+	if e != nil || direct.ProxyCommand != "" {
+		t.Fatalf("expected ProxyCommand none to clear wildcard proxyCommand, got: %+v err=%v", direct, e)
+	}
+	quoted, e := Resolve(context.Background(), "quoted")
+	if e != nil || quoted.ProxyCommand != `sh -c "nc -X 5 -x 127.0.0.1:11080 %h %p"` {
+		t.Fatalf("unexpected quoted proxyCommand: %+v err=%v", quoted, e)
+	}
+}

@@ -43,6 +43,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG_NAME }}
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -80,8 +81,32 @@ jobs:
           SHA_FILE="dist/SFTPUI-${VERSION}.dmg.sha256"
           SHA256="$(awk '{print $1}' "$SHA_FILE")"
 
+          TAG_BODY="$(git for-each-ref --format='%(contents)' "refs/tags/${TAG_NAME}" | sed -e 's/[[:space:]]*$//')"
+          PREV_TAG="$(git tag --sort=-v:refname | grep -v "^${TAG_NAME}$" | head -n 1 || true)"
+
+          if [[ -n "$TAG_BODY" ]]; then
+            CHANGELOG="$TAG_BODY"
+          elif [[ -n "$PREV_TAG" ]]; then
+            COMMITS="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..${TAG_NAME}")"
+            CHANGELOG="$(printf '## 更新内容\n\n%s' "${COMMITS:-"- 常规维护与构建更新"}")"
+          else
+            COMMITS="$(git log --no-merges --pretty=format:'- %s (%h)' -n 20 "${TAG_NAME}")"
+            CHANGELOG="$(printf '## 更新内容\n\n%s' "${COMMITS:-"- 初始版本发布"}")"
+          fi
+
+          COMPARE_LINE=""
+          if [[ -n "$PREV_TAG" ]]; then
+            COMPARE_LINE="**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG_NAME}"
+          fi
+
           NOTES="$(cat <<EOF
-          ## Homebrew 安装
+          ${CHANGELOG}
+
+          ---
+
+          ## 安装与校验
+
+          ### Homebrew 安装
 
           \`\`\`bash
           brew install --cask oroiteS/tap/sftp-ui
@@ -92,6 +117,8 @@ jobs:
 
           - **平台要求**：macOS 15 Sequoia 及以上（Universal 通用包：Apple Silicon + Intel）
           - **SHA-256**：\`${SHA256}\`
+
+          ${COMPARE_LINE}
           EOF
           )"
 
@@ -101,6 +128,5 @@ jobs:
           else
             gh release create "${TAG_NAME}" "$DMG" "$SHA_FILE" \
               --title "SFTP UI ${TAG_NAME}" \
-              --generate-notes \
               --notes "$NOTES"
           fi

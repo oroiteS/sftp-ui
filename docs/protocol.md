@@ -130,6 +130,7 @@
   "port": 22,
   "identityFiles": ["/Users/syn/.ssh/id_ed25519"],
   "proxyJump": "bastion",
+  "proxyCommand": "nc -X 5 -x 127.0.0.1:11080 %h %p",
   "sourceFile": "/Users/syn/.ssh/config"
 }
 ```
@@ -142,6 +143,7 @@
 | `port` | `int` | 是 | 端口（默认 `22`） |
 | `identityFiles` | `string[]` | 否 | 已展开 `~` 的私钥路径列表 |
 | `proxyJump` | `string` | 否 | 跳板机配置 |
+| `proxyCommand` | `string` | 否 | OpenSSH `ProxyCommand` 代理命令（如 SOCKS5 / HTTP 转发） |
 | `sourceFile` | `string` | 否 | 定义所在的配置文件路径 |
 
 ### 3.3 `TransferFileMeta`
@@ -299,13 +301,14 @@
   "keyPath": "",
   "passphrase": "",
   "proxyJump": "",
+  "proxyCommand": "",
   "forceNew": false,
   "trustUnknownHost": false
 }
 ```
 
 - `authType` 枚举：`"auto"`（按 `ssh-agent` -> `keyPath`/`identityFiles` -> `password` 顺序尝试）| `"agent"` | `"key"` | `"password"`。
-- 当提供 `alias` 时，`backend` 自动通过 `ssh -G <alias>` 补齐未显式覆盖的 `hostName`、`port`、`user`、`identityFiles`、`proxyJump`。
+- 当提供 `alias` 时，`backend` 自动通过 `ssh -G <alias>` 补齐未显式覆盖的 `hostName`、`port`、`user`、`identityFiles`、`proxyJump`、`proxyCommand`；当未提供 `alias` 但 `proxyCommand`/`proxyJump` 均为空时，也会按 `hostName` 尝试从 OpenSSH 配置解析动态代理规则。
 - 若遇到未知主机且 `trustUnknownHost == false`，`backend` 发送 `ssh.hostKeyPrompt` 事件并等待前端调用 `ssh.respondHostKey` 后继续或中止。
 - `result`:
 

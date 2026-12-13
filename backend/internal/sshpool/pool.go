@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/user"
@@ -22,11 +23,11 @@ import (
 )
 
 type Options struct {
-	HostKey, Alias, HostName, User, AuthType, Password, KeyPath, Passphrase, ProxyJump string
-	Port                                                                               int
-	ForceNew, TrustUnknownHost                                                         bool
-	identities                                                                         []string
-	forward, identitiesOnly                                                            bool
+	HostKey, Alias, HostName, User, AuthType, Password, KeyPath, Passphrase, ProxyJump, ProxyCommand string
+	Port                                                                                             int
+	ForceNew, TrustUnknownHost                                                                       bool
+	identities                                                                                       []string
+	forward, identitiesOnly                                                                          bool
 }
 type Session struct {
 	SSH          *ssh.Client
@@ -95,12 +96,23 @@ func (o *Options) complete(ctx context.Context) error {
 		if o.ProxyJump == "" {
 			o.ProxyJump = h.ProxyJump
 		}
+		if o.ProxyCommand == "" {
+			o.ProxyCommand = h.ProxyCommand
+		}
 		o.identities = h.IdentityFiles
 		o.forward = h.ForwardAgent
 		o.identitiesOnly = h.IdentitiesOnly
 	}
 	if o.HostName == "" || strings.ContainsAny(o.HostName, "\x00\r\n /") {
 		return rpc.Invalid("Invalid hostName")
+	}
+	if o.Alias == "" && o.ProxyCommand == "" && o.ProxyJump == "" && !strings.HasPrefix(o.HostName, "-") {
+		if h, err := sshcfg.Resolve(ctx, o.HostName); err == nil {
+			o.ProxyCommand = h.ProxyCommand
+			o.ProxyJump = h.ProxyJump
+		} else if ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 	if o.Port == 0 {
 		o.Port = 22
@@ -363,9 +375,22 @@ func (p *Pool) dial(ctx context.Context, o Options) (s *Session, err error) {
 	for _, hop := range append(chain, o) {
 		addr := net.JoinHostPort(strings.Trim(hop.HostName, "[]"), strconv.Itoa(hop.Port))
 		var conn net.Conn
+		var pc *proxyConn
 		dctx, stop := context.WithTimeout(ctx, 30*time.Second)
 		if session.SSH == nil {
-			conn, err = (&net.Dialer{}).DialContext(dctx, "tcp", addr)
+			if hop.ProxyCommand != "" && !strings.EqualFold(hop.ProxyCommand, "none") {
+				expanded, e := expandProxyCommand(hop.ProxyCommand, hop.Alias, hop.HostName, hop.User, hop.Port)
+				if e != nil {
+					stop()
+					return nil, e
+				}
+				pc, err = dialProxyCommand(dctx, expanded, addr)
+				if err == nil {
+					conn = pc
+				}
+			} else {
+				conn, err = (&net.Dialer{}).DialContext(dctx, "tcp", addr)
+			}
 		} else {
 			conn, err = session.SSH.DialContext(dctx, "tcp", addr)
 		}
@@ -378,6 +403,12 @@ func (p *Pool) dial(ctx context.Context, o Options) (s *Session, err error) {
 		abort()
 		if e != nil {
 			conn.Close()
+			var typed *rpc.Error
+			if pc != nil && !errors.As(e, &typed) {
+				if detail := pc.stderrDetail(); detail != "" {
+					return nil, fmt.Errorf("%w (ProxyCommand: %s)", e, detail)
+				}
+			}
 			return nil, e
 		}
 		session.SSH = client

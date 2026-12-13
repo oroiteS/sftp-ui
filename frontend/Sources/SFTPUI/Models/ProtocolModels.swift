@@ -73,6 +73,7 @@ public struct SSHConfigHost: Codable, Sendable, Equatable, Hashable, Identifiabl
     public var port: Int
     public var identityFiles: [String]?
     public var proxyJump: String?
+    public var proxyCommand: String?
     public var sourceFile: String?
     public var forwardAgent: Bool?
     public var identitiesOnly: Bool?
@@ -88,6 +89,7 @@ public struct SSHConfigHost: Codable, Sendable, Equatable, Hashable, Identifiabl
         port: Int = 22,
         identityFiles: [String]? = nil,
         proxyJump: String? = nil,
+        proxyCommand: String? = nil,
         sourceFile: String? = nil,
         forwardAgent: Bool? = nil,
         identitiesOnly: Bool? = nil
@@ -98,6 +100,7 @@ public struct SSHConfigHost: Codable, Sendable, Equatable, Hashable, Identifiabl
         self.port = port
         self.identityFiles = identityFiles
         self.proxyJump = proxyJump
+        self.proxyCommand = proxyCommand
         self.sourceFile = sourceFile
         self.forwardAgent = forwardAgent
         self.identitiesOnly = identitiesOnly
@@ -298,6 +301,7 @@ public struct SSHConnectParams: Codable, Sendable, Equatable {
     public var keyPath: String
     public var passphrase: String
     public var proxyJump: String
+    public var proxyCommand: String
     public var forceNew: Bool
     public var trustUnknownHost: Bool
 
@@ -313,6 +317,7 @@ public struct SSHConnectParams: Codable, Sendable, Equatable {
         keyPath: String = "",
         passphrase: String = "",
         proxyJump: String = "",
+        proxyCommand: String = "",
         forceNew: Bool = false,
         trustUnknownHost: Bool = false
     ) {
@@ -326,6 +331,7 @@ public struct SSHConnectParams: Codable, Sendable, Equatable {
         self.keyPath = keyPath
         self.passphrase = passphrase
         self.proxyJump = proxyJump
+        self.proxyCommand = proxyCommand
         self.forceNew = forceNew
         self.trustUnknownHost = trustUnknownHost
     }

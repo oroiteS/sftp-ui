@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ type Host struct {
 	Port          int      `json:"port"`
 	IdentityFiles []string `json:"identityFiles,omitempty"`
 	ProxyJump     string   `json:"proxyJump,omitempty"`
+	ProxyCommand  string   `json:"proxyCommand,omitempty"`
 	SourceFile    string   `json:"sourceFile,omitempty"`
 }
 type Resolved struct {
@@ -87,6 +89,27 @@ func words(line string) []string {
 	return out
 }
 
+// directiveTail extracts the raw argument value after the first keyword and optional '='.
+func directiveTail(line string) string {
+	s := strings.TrimSpace(line)
+	if s == "" || strings.HasPrefix(s, "#") {
+		return ""
+	}
+	i := 0
+	for i < len(s) && !unicode.IsSpace(rune(s[i])) && s[i] != '=' {
+		i++
+	}
+	rest := strings.TrimLeftFunc(s[i:], unicode.IsSpace)
+	if strings.HasPrefix(rest, "=") {
+		rest = strings.TrimLeftFunc(rest[1:], unicode.IsSpace)
+	}
+	rest = strings.TrimSpace(rest)
+	if len(rest) >= 2 && (rest[0] == '"' || rest[0] == '\'') && rest[len(rest)-1] == rest[0] && !strings.ContainsRune(rest[1:len(rest)-1], rune(rest[0])) {
+		return rest[1 : len(rest)-1]
+	}
+	return rest
+}
+
 // read expands Include globs relative to ~/.ssh and breaks recursive include cycles.
 func read(file, base string, active map[string]bool) ([]directive, error) {
 	if active[file] || len(active) >= 32 {
@@ -110,6 +133,11 @@ func read(file, base string, active map[string]bool) ([]directive, error) {
 			continue
 		}
 		d := directive{key: strings.ToLower(tokens[0]), args: tokens[1:], source: file}
+		if d.key == "proxycommand" {
+			if raw := directiveTail(s.Text()); raw != "" {
+				d.args = []string{raw}
+			}
+		}
 		if d.key == "include" {
 			for _, pattern := range d.args {
 				p := Expand(pattern)
@@ -195,8 +223,12 @@ func evaluate(alias string, entries []directive) Resolved {
 					h.IdentityFiles = append(h.IdentityFiles, Expand(v))
 				}
 			case "proxyjump":
-				if v != "none" {
+				if !strings.EqualFold(v, "none") {
 					h.ProxyJump = v
+				}
+			case "proxycommand":
+				if !strings.EqualFold(v, "none") {
+					h.ProxyCommand = v
 				}
 			case "forwardagent":
 				h.ForwardAgent = v == "yes"
@@ -249,7 +281,20 @@ func Resolve(ctx context.Context, alias string) (Resolved, error) {
 	if alias == "" || strings.HasPrefix(alias, "-") || strings.ContainsAny(alias, " \t\r\n\x00") {
 		return Resolved{}, rpc.Invalid("Invalid SSH alias")
 	}
-	output, err := exec.CommandContext(ctx, "ssh", "-G", "--", alias).Output()
+	args := []string{"-G"}
+	if u, uerr := user.Current(); uerr == nil {
+		home := Expand("~")
+		if home != "" && home != u.HomeDir {
+			cfgPath := filepath.Join(home, ".ssh", "config")
+			if _, statErr := os.Stat(cfgPath); statErr == nil {
+				args = append(args, "-F", cfgPath)
+			} else {
+				args = append(args, "-F", os.DevNull)
+			}
+		}
+	}
+	args = append(args, "--", alias)
+	output, err := exec.CommandContext(ctx, "ssh", args...).Output()
 	if ctx.Err() != nil {
 		return Resolved{}, ctx.Err()
 	}

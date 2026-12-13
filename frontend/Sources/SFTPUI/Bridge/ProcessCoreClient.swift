@@ -88,6 +88,36 @@ public actor ProcessCoreClient: CoreClientProtocol {
         return nil
     }
 
+    /// Builds the subprocess environment, appending standard macOS/Homebrew tool directories to `PATH`
+    /// so `ssh -G` Match exec probes and `ProxyCommand` helpers resolve reliably when launched as a GUI app.
+    private static func buildSubprocessEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var env = base
+        let existing = (env["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        var seen = Set(existing)
+        var merged = existing
+        let fallbackDirs = [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin"
+        ]
+        for dir in fallbackDirs where !seen.contains(dir) {
+            seen.insert(dir)
+            merged.append(dir)
+        }
+        env["PATH"] = merged.joined(separator: ":")
+        return env
+    }
+
     /// Launches `sftp-core` and performs the initial `system.ping` handshake.
     public func start() async throws -> SystemPingResult {
         if process?.isRunning == true {
@@ -103,6 +133,7 @@ public actor ProcessCoreClient: CoreClientProtocol {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binaryPath)
+        proc.environment = Self.buildSubprocessEnvironment()
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
