@@ -286,9 +286,9 @@ public final class AppStore {
         storageStore: AppStorageStore = AppStorageStore(),
         keychainStore: KeychainStore = KeychainStore(),
         queueURL: URL? = nil,
-        sleepAssertionController: SleepAssertionController = SleepAssertionController()
+        sleepAssertionController: SleepAssertionController? = nil
     ) {
-        self.sleepAssertionController = sleepAssertionController
+        self.sleepAssertionController = sleepAssertionController ?? SleepAssertionController()
         self.queueStorage = TransferQueueStorage(
             fileURL: queueURL ?? storageStore.fileURL.deletingLastPathComponent().appendingPathComponent("transfers.json")
         )
