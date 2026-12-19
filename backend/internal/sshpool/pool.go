@@ -30,18 +30,19 @@ type Options struct {
 	forward, identitiesOnly                                                                          bool
 }
 type Session struct {
-	SSH          *ssh.Client
-	SFTP         *sftp.Client
-	Home, ID     string
-	ForwardAgent bool
-	hops         []*ssh.Client
-	agentSockets []net.Conn
-	agentStops   []func() bool
-	refs         int
-	idleSince    time.Time
-	timer        *time.Timer
-	generation   uint64
-	key          [32]byte
+	SSH               *ssh.Client
+	SFTP              *sftp.Client
+	Home, ID          string
+	Endpoint, HostKey string
+	ForwardAgent      bool
+	hops              []*ssh.Client
+	agentSockets      []net.Conn
+	agentStops        []func() bool
+	refs              int
+	idleSince         time.Time
+	timer             *time.Timer
+	generation        uint64
+	key               [32]byte
 }
 type Pool struct {
 	mu      sync.Mutex
@@ -206,6 +207,8 @@ func (p *Pool) Connect(ctx context.Context, o Options) (any, error) {
 		return nil, context.Canceled
 	}
 	s.key = key
+	s.Endpoint = o.User + "@" + net.JoinHostPort(o.HostName, strconv.Itoa(o.Port))
+	s.HostKey = o.HostKey
 	s.ID = rpc.ID("conn")
 	s.refs = 1
 	p.byID[s.ID] = s

@@ -53,6 +53,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Synchronous safety net ensuring session and system integrations are torn down if the app terminates abruptly.
     public func applicationWillTerminate(_ notification: Notification) {
         guard let store, !hasCompletedGracefulShutdown else { return }
+        store.saveTransferQueue()
         store.saveCurrentSessionSnapshot()
         store.teardownSystemIntegrations()
     }

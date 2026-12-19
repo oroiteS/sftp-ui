@@ -10,7 +10,7 @@ import (
 
 // archiveFolder stages an entire tree and publishes only after both ends of the tar stream succeed.
 func (j *job) archiveFolder(b disk, src, dst string, info, old os.FileInfo, limit *bandwidth) (bool, error) {
-	session, err := j.manager.pool.Get(j.batch.conn)
+	session, err := j.manager.pool.Get(j.conn)
 	if err != nil {
 		return true, err
 	}

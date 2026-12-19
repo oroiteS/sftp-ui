@@ -17,11 +17,13 @@ public actor MockCoreClient: CoreClientProtocol {
     private var pendingHostKeyPrompts: [String: CheckedContinuation<Bool, Never>] = [:]
 
     private var rateLimit = TransferRateLimitPayload(uploadBytesPerSec: 0, downloadBytesPerSec: 0)
+    private(set) var lastTransferEnqueue: TransferEnqueueParams?
     private var transferOptions = TransferOptionsPayload()
     private var poolOptions = SSHPoolOptionsPayload()
     private var diagnosticsConfig = SystemDiagnosticsPayload(enabled: false, logDir: "\(NSHomeDirectory())/Library/Logs/SFTPUI")
     private var mockLogFiles: [DiagnosticLogFile] = []
     private var mockLogContents: [String: String] = [:]
+    private var conflictWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var batchPolicies: [String: ConflictAction] = [:]
     private var pendingConflicts: [String: CheckedContinuation<(ConflictAction, Bool), Never>] = [:]
     private var transferStates: [String: MockTransferControlState] = [:]
@@ -48,8 +50,15 @@ public actor MockCoreClient: CoreClientProtocol {
     }
 
     private struct MockTransferControlState {
-        var paused: Bool = false
-        var cancelled: Bool = false
+        let batchId: String
+        var item: TransferEnqueuedItem
+        var connection: MockConnection
+        let direction: TransferDirection
+        let policy: ConflictPolicy
+        var total: Int64
+        var transferred: Int64 = 0
+        var resolved = false
+        var conflictId: String?
     }
 
     /// Creates a `MockCoreClient` pre-populated with realistic hosts and virtual remote trees.
@@ -132,6 +141,8 @@ public actor MockCoreClient: CoreClientProtocol {
             task.cancel()
         }
         transferTasks.removeAll()
+        for continuation in pendingConflicts.values { continuation.resume(returning: (.cancel, false)) }
+        pendingConflicts.removeAll()
         eventContinuation.finish()
     }
 
@@ -486,6 +497,7 @@ public actor MockCoreClient: CoreClientProtocol {
     /// Enqueues simulated transfers with live progress, rate limiting, and conflict prompts.
     public func enqueueTransfer(_ params: TransferEnqueueParams) async throws -> TransferEnqueueResult {
         let conn = try requireConnection(params.connectionId)
+        lastTransferEnqueue = params
         batchCounter += 1
         let batchId = "batch-\(batchCounter)"
         var enqueued: [TransferEnqueuedItem] = []
@@ -501,22 +513,14 @@ public actor MockCoreClient: CoreClientProtocol {
                 state: .queued
             )
             enqueued.append(entry)
-            transferStates["\(batchId)::\(itemId)"] = MockTransferControlState()
-        }
-
-        let policy = params.defaultConflictPolicy ?? .ask
-        let batchTask = Task { [weak self] in
-            guard let self else { return }
-            await self.runMockBatch(
-                batchId: batchId,
-                connection: conn,
-                direction: params.direction,
-                items: enqueued,
-                defaultPolicy: policy
+            let key = "\(batchId)::\(itemId)"
+            transferStates[key] = MockTransferControlState(
+                batchId: batchId, item: entry, connection: conn, direction: params.direction,
+                policy: params.defaultConflictPolicy ?? .ask,
+                total: max(128 * 1024, determineItemSize(item: entry, direction: params.direction, connection: conn))
             )
+            scheduleMockTransfer(key)
         }
-        transferTasks[batchId] = batchTask
-
         return TransferEnqueueResult(batchId: batchId, items: enqueued)
     }
 
@@ -558,17 +562,39 @@ public actor MockCoreClient: CoreClientProtocol {
             }
             return key.hasPrefix("\(params.batchId)::")
         }
+        guard !keys.isEmpty else {
+            throw CoreError(code: -32602, message: "Unknown batchId or itemId", data: CoreErrorData(errorKey: CoreErrorKey.invalidParams.rawValue))
+        }
+        let connection = try params.connectionId.map { try requireConnection($0) }
         for key in keys {
+            guard var job = transferStates[key] else { continue }
             switch params.action {
-            case .pause:
-                transferStates[key]?.paused = true
+            case .pause, .cancel:
+                guard !job.item.state.isTerminal else { continue }
+                transferTasks.removeValue(forKey: key)?.cancel()
+                if let id = job.conflictId {
+                    pendingConflicts.removeValue(forKey: id)?.resume(returning: (.cancel, false))
+                    job.conflictId = nil
+                }
+                publishMockState(key, job, params.action == .pause ? .paused : .cancelled)
             case .resume, .retry:
-                transferStates[key]?.paused = false
-                transferStates[key]?.cancelled = false
-            case .cancel:
-                transferStates[key]?.cancelled = true
+                if job.item.state == .cancelled && params.action == .retry {
+                    job.transferred = 0
+                    job.resolved = false
+                } else if job.item.state != .paused && job.item.state != .failed {
+                    continue
+                }
+                if let connection { job.connection = connection }
+                publishMockState(key, job, .queued)
+                scheduleMockTransfer(key)
             }
         }
+        return OKResult(ok: true)
+    }
+
+    /// Mock transfers have no persistent staging files.
+    public func cleanupPartial(_ params: TransferCleanupPartialParams) async throws -> OKResult {
+        if let connectionId = params.connectionId { _ = try requireConnection(connectionId) }
         return OKResult(ok: true)
     }
 
@@ -583,13 +609,7 @@ public actor MockCoreClient: CoreClientProtocol {
 
     /// Stores mock transfer concurrency, skip-unchanged, and tar archive options.
     public func setTransferOptions(_ params: TransferOptionsPayload) async throws -> TransferOptionsPayload {
-        transferOptions = TransferOptionsPayload(
-            maxConcurrentFiles: params.maxConcurrentFiles,
-            skipUnchanged: params.skipUnchanged,
-            mtimeToleranceSec: params.mtimeToleranceSec,
-            compressFolderUpload: params.compressFolderUpload,
-            archiveFolderDownload: params.archiveFolderDownload
-        )
+        transferOptions = params
         return transferOptions
     }
 
@@ -883,168 +903,78 @@ public actor MockCoreClient: CoreClientProtocol {
 
     // MARK: - Transfer Simulation Internals
 
-    /// Runs a simulated batch of transfers, checking for conflicts and streaming progress updates.
-    private func runMockBatch(
-        batchId: String,
-        connection: MockConnection,
-        direction: TransferDirection,
-        items: [TransferEnqueuedItem],
-        defaultPolicy: ConflictPolicy
-    ) async {
-        for item in items {
-            let stateKey = "\(batchId)::\(item.itemId)"
-            let totalBytes: Int64 = max(128 * 1024, determineItemSize(item: item, direction: direction, connection: connection))
-
-            var effectiveRemotePath = item.remotePath
-            var effectiveLocalPath = item.localPath
-
-            let targetExists = checkTargetExists(item: item, direction: direction, connection: connection)
-            if targetExists {
-                let decision = await resolveItemConflict(
-                    batchId: batchId,
-                    item: item,
-                    direction: direction,
-                    defaultPolicy: defaultPolicy,
-                    totalBytes: totalBytes
-                )
-                switch decision {
-                case .overwrite:
-                    break
-                case .skip:
-                    emitState(
-                        batchId: batchId,
-                        itemId: item.itemId,
-                        direction: direction,
-                        localPath: effectiveLocalPath,
-                        remotePath: effectiveRemotePath,
-                        state: .skipped,
-                        totalBytes: totalBytes,
-                        transferredBytes: 0
-                    )
-                    continue
-                case .keepBoth:
-                    if direction == .upload {
-                        effectiveRemotePath = appendCopySuffix(to: effectiveRemotePath)
-                    } else {
-                        effectiveLocalPath = appendCopySuffix(to: effectiveLocalPath)
-                    }
-                case .cancel:
-                    emitState(
-                        batchId: batchId,
-                        itemId: item.itemId,
-                        direction: direction,
-                        localPath: effectiveLocalPath,
-                        remotePath: effectiveRemotePath,
-                        state: .cancelled,
-                        totalBytes: totalBytes,
-                        transferredBytes: 0
-                    )
-                    return
-                }
-            }
-
-            emitState(
-                batchId: batchId,
-                itemId: item.itemId,
-                direction: direction,
-                localPath: effectiveLocalPath,
-                remotePath: effectiveRemotePath,
-                state: .running,
-                totalBytes: totalBytes,
-                transferredBytes: 0
-            )
-
-            var transferred: Int64 = 0
-            var wasPaused = false
-
-            while transferred < totalBytes {
-                if Task.isCancelled || transferStates[stateKey]?.cancelled == true {
-                    emitState(
-                        batchId: batchId,
-                        itemId: item.itemId,
-                        direction: direction,
-                        localPath: effectiveLocalPath,
-                        remotePath: effectiveRemotePath,
-                        state: .cancelled,
-                        totalBytes: totalBytes,
-                        transferredBytes: transferred
-                    )
-                    return
-                }
-
-                if transferStates[stateKey]?.paused == true {
-                    if !wasPaused {
-                        wasPaused = true
-                        emitState(
-                            batchId: batchId,
-                            itemId: item.itemId,
-                            direction: direction,
-                            localPath: effectiveLocalPath,
-                            remotePath: effectiveRemotePath,
-                            state: .paused,
-                            totalBytes: totalBytes,
-                            transferredBytes: transferred
-                        )
-                    }
-                    try? await Task.sleep(for: .milliseconds(120))
-                    continue
-                } else if wasPaused {
-                    wasPaused = false
-                    emitState(
-                        batchId: batchId,
-                        itemId: item.itemId,
-                        direction: direction,
-                        localPath: effectiveLocalPath,
-                        remotePath: effectiveRemotePath,
-                        state: .running,
-                        totalBytes: totalBytes,
-                        transferredBytes: transferred
-                    )
-                }
-
-                let limit = direction == .upload ? rateLimit.uploadBytesPerSec : rateLimit.downloadBytesPerSec
-                let simulatedSpeed: Int64 = limit > 0 ? limit : 4 * 1024 * 1024
-                let stepBytes = max(16 * 1024, simulatedSpeed / 8)
-                transferred = min(totalBytes, transferred + stepBytes)
-
-                eventContinuation.yield(
-                    .transferProgress(
-                        TransferProgressEvent(
-                            batchId: batchId,
-                            itemId: item.itemId,
-                            transferredBytes: transferred,
-                            totalBytes: totalBytes,
-                            speedBytesPerSec: simulatedSpeed
-                        )
-                    )
-                )
-                try? await Task.sleep(for: .milliseconds(110))
-            }
-
-            commitCompletedMockTransfer(
-                connection: connection,
-                direction: direction,
-                localPath: effectiveLocalPath,
-                remotePath: effectiveRemotePath,
-                isDir: item.isDir,
-                size: totalBytes
-            )
-
-            emitState(
-                batchId: batchId,
-                itemId: item.itemId,
-                direction: direction,
-                localPath: effectiveLocalPath,
-                remotePath: effectiveRemotePath,
-                state: .completed,
-                totalBytes: totalBytes,
-                transferredBytes: totalBytes
-            )
-        }
-        batchPolicies.removeValue(forKey: batchId)
+    /// Store and report exactly the same progress for control and simulation events.
+    private func publishMockState(_ key: String, _ job: MockTransferControlState, _ state: TransferItemState) {
+        transferStates[key] = job
+        transferStates[key]?.item.state = state
+        emitState(
+            batchId: job.batchId, itemId: job.item.itemId, direction: job.direction,
+            localPath: job.item.localPath, remotePath: job.item.remotePath, state: state,
+            totalBytes: job.total, transferredBytes: job.transferred
+        )
     }
 
-    /// Emits a `transfer.conflict` event and suspends until `transfer.resolveConflict` is invoked.
+    /// Each item owns a cancellable attempt so pausing one never blocks its siblings.
+    private func scheduleMockTransfer(_ key: String) {
+        transferTasks[key] = Task { [weak self] in
+            await self?.runMockTransfer(key)
+        }
+    }
+
+    /// Resume the simulated cursor, preserving the original choice of destination.
+    private func runMockTransfer(_ key: String) async {
+        guard !Task.isCancelled, var job = transferStates[key] else { return }
+        if !job.resolved && checkTargetExists(item: job.item, direction: job.direction, connection: job.connection) {
+            let decision = await resolveItemConflict(
+                batchId: job.batchId, item: job.item, direction: job.direction,
+                defaultPolicy: job.policy, totalBytes: job.total
+            )
+            guard !Task.isCancelled else { return }
+            switch decision {
+            case .overwrite:
+                break
+            case .skip, .cancel:
+                publishMockState(key, job, decision == .skip ? .skipped : .cancelled)
+                return
+            case .keepBoth:
+                if job.direction == .upload {
+                    job.item.remotePath = appendCopySuffix(to: job.item.remotePath)
+                } else {
+                    job.item.localPath = appendCopySuffix(to: job.item.localPath)
+                }
+            }
+        }
+        job.resolved = true
+        publishMockState(key, job, .running)
+        while job.transferred < job.total {
+            let limit = job.direction == .upload ? rateLimit.uploadBytesPerSec : rateLimit.downloadBytesPerSec
+            let speed: Int64 = limit > 0 ? limit : 4 * 1024 * 1024
+            job.transferred = min(job.total, job.transferred + max(16 * 1024, speed / 8))
+            transferStates[key]?.transferred = job.transferred
+            eventContinuation.yield(.transferProgress(TransferProgressEvent(
+                batchId: job.batchId, itemId: job.item.itemId, transferredBytes: job.transferred,
+                totalBytes: job.total, speedBytesPerSec: speed
+            )))
+            do { try await Task.sleep(for: .milliseconds(110)) } catch { return }
+        }
+        commitCompletedMockTransfer(
+            connection: job.connection, direction: job.direction, localPath: job.item.localPath,
+            remotePath: job.item.remotePath, isDir: job.item.isDir, size: job.total
+        )
+        publishMockState(key, job, .completed)
+        transferTasks.removeValue(forKey: key)
+    }
+
+    /// Give the next conflict in this batch access to the updated apply-to-all policy.
+    private func releaseConflictPrompt(_ batchId: String) {
+        if conflictWaiters[batchId]?.isEmpty == true {
+            conflictWaiters.removeValue(forKey: batchId)
+        } else {
+            conflictWaiters[batchId]?.removeFirst().resume()
+        }
+    }
+
+    /// Ask one question per batch at a time while unrelated transfers continue running.
     private func resolveItemConflict(
         batchId: String,
         item: TransferEnqueuedItem,
@@ -1052,14 +982,22 @@ public actor MockCoreClient: CoreClientProtocol {
         defaultPolicy: ConflictPolicy,
         totalBytes: Int64
     ) async -> ConflictAction {
-        if let batchPolicy = batchPolicies[batchId] {
-            return batchPolicy
-        }
         switch defaultPolicy {
         case .overwrite: return .overwrite
         case .skip: return .skip
         case .keepBoth: return .keepBoth
         case .ask: break
+        }
+
+        if conflictWaiters[batchId] == nil {
+            conflictWaiters[batchId] = []
+        } else {
+            await withCheckedContinuation { conflictWaiters[batchId]?.append($0) }
+        }
+        defer { releaseConflictPrompt(batchId) }
+        guard !Task.isCancelled else { return .cancel }
+        if let batchPolicy = batchPolicies[batchId] {
+            return batchPolicy
         }
 
         emitState(
@@ -1090,6 +1028,9 @@ public actor MockCoreClient: CoreClientProtocol {
         )
 
         let (action, applyToAll) = await withCheckedContinuation { (continuation: CheckedContinuation<(ConflictAction, Bool), Never>) in
+            let key = "\(batchId)::\(item.itemId)"
+            transferStates[key]?.conflictId = conflictId
+            transferStates[key]?.item.state = .waitingConflict
             pendingConflicts[conflictId] = continuation
             eventContinuation.yield(
                 .transferConflict(

@@ -93,6 +93,26 @@ public struct TransferDrawerView: View {
 
             Spacer()
 
+            if store.isPreventingSleep {
+                Label(L10n.t("防休眠中", "Awake", lang: store.appLanguage), systemImage: "cup.and.saucer.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            Button(L10n.t("全部暂停", "Pause All", lang: store.appLanguage)) {
+                Task { await store.pauseAllTransfers() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!transfers.hasInFlightTransfers)
+
+            Button(L10n.t("全部继续", "Resume All", lang: store.appLanguage)) {
+                Task { await store.resumeAllTransfers() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!transfers.items.contains { $0.state == .paused || $0.state == .failed })
+
             // Inline Rate Limit Button
             Button {
                 showRateLimitPopover.toggle()
@@ -135,6 +155,9 @@ public struct TransferDrawerView: View {
                         .font(.system(size: 13.5, weight: .medium))
                         .lineLimit(1)
                     TransferStateBadge(state: item.state)
+                    if let host = item.hostDisplayName {
+                        Text(host).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
                 Text(item.direction == .upload ? "-> \(item.remotePath)" : "-> \(item.localPath)")
                     .font(.system(size: 12, design: .monospaced))
@@ -169,42 +192,42 @@ public struct TransferDrawerView: View {
             HStack(spacing: 4) {
                 if item.state == .running || item.state == .queued {
                     Button {
-                        Task { await store.transferStore.controlItem(item, action: .pause, using: store.coreClient) }
+                        Task { await store.pauseTransferItem(item) }
                     } label: {
                         Image(systemName: "pause.fill")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .quickTooltip("Pause", edge: .top, alignTrailing: true)
+                    .quickTooltip(L10n.t("暂停", "Pause", lang: store.appLanguage), edge: .top, alignTrailing: true)
                 } else if item.state == .paused {
                     Button {
-                        Task { await store.transferStore.controlItem(item, action: .resume, using: store.coreClient) }
+                        Task { await store.resumeTransferItem(item) }
                     } label: {
                         Image(systemName: "play.fill")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .quickTooltip("Resume", edge: .top, alignTrailing: true)
+                    .quickTooltip(L10n.t("继续", "Resume", lang: store.appLanguage), edge: .top, alignTrailing: true)
                 } else if item.state == .failed || item.state == .cancelled {
                     Button {
-                        Task { await store.transferStore.controlItem(item, action: .retry, using: store.coreClient) }
+                        Task { await store.resumeTransferItem(item) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .quickTooltip("Retry", edge: .top, alignTrailing: true)
+                    .quickTooltip(L10n.t("重试", "Retry", lang: store.appLanguage), edge: .top, alignTrailing: true)
                 }
 
-                if !item.state.isTerminal {
+                if !item.state.isTerminal || item.state == .failed {
                     Button {
-                        Task { await store.transferStore.controlItem(item, action: .cancel, using: store.coreClient) }
+                        Task { await store.cancelTransferItem(item) }
                     } label: {
                         Image(systemName: "xmark")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .quickTooltip("Cancel", edge: .top, alignTrailing: true)
+                    .quickTooltip(L10n.t("取消", "Cancel", lang: store.appLanguage), edge: .top, alignTrailing: true)
                 }
             }
         }

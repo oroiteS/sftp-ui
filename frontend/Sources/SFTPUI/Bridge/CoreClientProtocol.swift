@@ -74,6 +74,9 @@ public protocol CoreClientProtocol: Sendable {
     /// Pauses, resumes, cancels, or retries a transfer batch or item.
     func controlTransfer(_ params: TransferControlParams) async throws -> OKResult
 
+    /// Discards partial data without enqueueing a restored item.
+    func cleanupPartial(_ params: TransferCleanupPartialParams) async throws -> OKResult
+
     /// Updates global upload and download bandwidth limits in real time.
     func setRateLimit(_ params: TransferRateLimitPayload) async throws -> TransferRateLimitPayload
 

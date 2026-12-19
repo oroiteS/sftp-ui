@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"sftp-ui/backend/internal/archive"
 	"sftp-ui/backend/internal/diag"
@@ -38,8 +39,14 @@ func serve(parent context.Context, input io.Reader, output io.Writer) error {
 	go func() { _, e := io.Copy(wr, input); wr.CloseWithError(e) }()
 	stop := context.AfterFunc(ctx, func() { rd.Close() })
 	defer stop()
-	e := router.Serve(ctx, rd, func() { cancel(); p.Close() })
-	m.Wait()
+	e := router.Serve(ctx, rd, func() {
+		cancel()
+		timeout := time.AfterFunc(2*time.Second, p.Close)
+		m.Wait()
+		if timeout.Stop() {
+			p.Close()
+		}
+	})
 	if parent.Err() != nil {
 		return nil
 	}

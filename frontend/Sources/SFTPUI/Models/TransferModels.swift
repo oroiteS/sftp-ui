@@ -1,11 +1,15 @@
 import Foundation
 
 /// Presentation model for a single item in the transfer queue drawer.
-public struct TransferItemViewModel: Sendable, Equatable, Identifiable {
+public struct TransferItemViewModel: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var batchId: String
     public var itemId: String
     public var connectionId: String
+    public var hostKey: String?
+    public var hostDisplayName: String?
+    public var defaultConflictPolicy: ConflictPolicy
+    public var isRestoredFromDisk: Bool
     public var direction: TransferDirection
     public var localPath: String
     public var remotePath: String
@@ -33,7 +37,11 @@ public struct TransferItemViewModel: Sendable, Equatable, Identifiable {
         speedBytesPerSec: Int64 = 0,
         error: String? = nil,
         errorKey: String? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        hostKey: String? = nil,
+        hostDisplayName: String? = nil,
+        defaultConflictPolicy: ConflictPolicy = .ask,
+        isRestoredFromDisk: Bool = false
     ) {
         self.id = "\(batchId)::\(itemId)"
         self.batchId = batchId
@@ -50,6 +58,10 @@ public struct TransferItemViewModel: Sendable, Equatable, Identifiable {
         self.error = error
         self.errorKey = errorKey
         self.createdAt = createdAt
+        self.hostKey = hostKey
+        self.hostDisplayName = hostDisplayName
+        self.defaultConflictPolicy = defaultConflictPolicy
+        self.isRestoredFromDisk = isRestoredFromDisk
     }
 
     /// Display file name extracted from the source path.

@@ -54,16 +54,25 @@ func (d disk) list(ctx context.Context, p string) ([]string, error) {
 }
 
 // open opens a regular source stream.
-func (d disk) open(p string) (io.ReadCloser, error) {
+func (d disk) open(p string) (io.ReadSeekCloser, error) {
 	if d.client != nil {
 		return d.client.Open(p)
 	}
 	return os.Open(p)
 }
 
-// create exclusively opens a staging file.
-func (d disk) create(p string) (io.WriteCloser, error) {
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+type partFile interface {
+	io.WriteCloser
+	io.Seeker
+	Truncate(int64) error
+}
+
+// openPart never uses append, which overrides explicit SFTP packet offsets.
+func (d disk) openPart(p string, create bool) (partFile, error) {
+	flags := os.O_WRONLY
+	if create {
+		flags |= os.O_CREATE | os.O_EXCL
+	}
 	if d.client != nil {
 		return d.client.OpenFile(p, flags)
 	}

@@ -5,7 +5,15 @@ import Observation
 @Observable
 @MainActor
 public final class TransferStore {
-    public var items: [TransferItemViewModel] = []
+    public var items: [TransferItemViewModel] = [] {
+        didSet { onQueueChanged?() }
+    }
+    @ObservationIgnored var onQueueChanged: (() -> Void)?
+
+    /// Paused and conflict-blocked transfers must allow idle sleep.
+    public var hasInFlightTransfers: Bool {
+        items.contains { $0.state == .running || $0.state == .queued }
+    }
     public var rateLimit: RateLimitConfig = RateLimitConfig()
     public var pendingConflicts: [TransferConflictEvent] = []
     public var isDrawerExpanded: Bool = true
@@ -47,26 +55,38 @@ public final class TransferStore {
     public func recordEnqueuedBatch(
         result: TransferEnqueueResult,
         connectionId: String,
-        direction: TransferDirection
+        direction: TransferDirection,
+        hostKey: String? = nil,
+        hostDisplayName: String? = nil,
+        policy: ConflictPolicy = .ask,
+        replacing restored: TransferItemViewModel? = nil
     ) {
+        var rows = items
         for item in result.items {
             let key = "\(result.batchId)::\(item.itemId)"
-            if !items.contains(where: { $0.id == key }) {
-                items.insert(
-                    TransferItemViewModel(
-                        batchId: result.batchId,
-                        itemId: item.itemId,
-                        connectionId: connectionId,
-                        direction: direction,
-                        localPath: item.localPath,
-                        remotePath: item.remotePath,
-                        isDir: item.isDir,
-                        state: item.state
-                    ),
-                    at: 0
-                )
+            // A notification may have reached the MainActor before the enqueue reply.
+            let early = rows.firstIndex { $0.id == key }
+            var row = early.map { rows.remove(at: $0) } ?? TransferItemViewModel(
+                batchId: result.batchId, itemId: item.itemId, direction: direction,
+                localPath: item.localPath, remotePath: item.remotePath, state: item.state
+            )
+            row.connectionId = connectionId
+            row.hostKey = hostKey
+            row.hostDisplayName = hostDisplayName
+            row.defaultConflictPolicy = policy
+            row.isDir = item.isDir
+            if let restored, let index = rows.firstIndex(where: { $0.id == restored.id }) {
+                row.createdAt = restored.createdAt
+                if row.totalBytes == 0 && !row.state.isTerminal {
+                    row.totalBytes = restored.totalBytes
+                    row.transferredBytes = restored.transferredBytes
+                }
+                rows[index] = row
+            } else {
+                rows.insert(row, at: early ?? 0)
             }
         }
+        items = rows
         isDrawerExpanded = true
     }
 
@@ -74,16 +94,18 @@ public final class TransferStore {
     public func handleStateChanged(_ event: TransferStateChangedEvent) {
         let key = "\(event.batchId)::\(event.itemId)"
         if let idx = items.firstIndex(where: { $0.id == key }) {
-            items[idx].state = event.state
-            items[idx].localPath = event.localPath
-            items[idx].remotePath = event.remotePath
-            items[idx].totalBytes = max(items[idx].totalBytes, event.totalBytes)
-            items[idx].transferredBytes = event.transferredBytes
-            items[idx].error = event.error?.isEmpty == true ? nil : event.error
-            items[idx].errorKey = event.errorKey?.isEmpty == true ? nil : event.errorKey
-            if event.state != .running {
-                items[idx].speedBytesPerSec = 0
+            var row = items[idx]
+            row.state = event.state
+            row.localPath = event.localPath
+            row.remotePath = event.remotePath
+            if event.totalBytes > 0 || event.transferredBytes > 0 || event.state.isTerminal {
+                row.totalBytes = event.totalBytes
+                row.transferredBytes = event.transferredBytes
             }
+            row.error = event.error?.isEmpty == true ? nil : event.error
+            row.errorKey = event.errorKey?.isEmpty == true ? nil : event.errorKey
+            if event.state != .running { row.speedBytesPerSec = 0 }
+            items[idx] = row
         } else {
             items.insert(
                 TransferItemViewModel(
@@ -102,6 +124,9 @@ public final class TransferStore {
             )
         }
 
+        if event.state != .waitingConflict {
+            pendingConflicts.removeAll { $0.batchId == event.batchId && $0.itemId == event.itemId }
+        }
         if event.state == .completed {
             onTransferCompleted?(event)
         }
@@ -111,12 +136,12 @@ public final class TransferStore {
     public func handleProgress(_ event: TransferProgressEvent) {
         let key = "\(event.batchId)::\(event.itemId)"
         guard let idx = items.firstIndex(where: { $0.id == key }) else { return }
-        items[idx].transferredBytes = event.transferredBytes
-        items[idx].totalBytes = max(items[idx].totalBytes, event.totalBytes)
-        items[idx].speedBytesPerSec = event.speedBytesPerSec
-        if items[idx].state == .queued {
-            items[idx].state = .running
-        }
+        var row = items[idx]
+        row.transferredBytes = event.transferredBytes
+        row.totalBytes = row.isDir ? max(row.totalBytes, event.totalBytes) : event.totalBytes
+        row.speedBytesPerSec = event.speedBytesPerSec
+        if row.state == .queued { row.state = .running }
+        items[idx] = row
     }
 
     /// Appends a `transfer.conflict` prompt to the FIFO resolution queue.
@@ -141,21 +166,6 @@ public final class TransferStore {
                     action: action,
                     applyToAll: applyToAll
                 )
-            )
-        } catch {
-            lastTransferError = error.localizedDescription
-        }
-    }
-
-    /// Sends a pause, resume, cancel, or retry control command for an item.
-    public func controlItem(
-        _ item: TransferItemViewModel,
-        action: TransferControlAction,
-        using client: any CoreClientProtocol
-    ) async {
-        do {
-            _ = try await client.controlTransfer(
-                TransferControlParams(batchId: item.batchId, itemId: item.itemId, action: action)
             )
         } catch {
             lastTransferError = error.localizedDescription

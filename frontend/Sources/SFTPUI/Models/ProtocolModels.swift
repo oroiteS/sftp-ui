@@ -588,18 +588,21 @@ public struct TransferEnqueueParams: Codable, Sendable, Equatable {
     public var direction: TransferDirection
     public var items: [TransferEnqueueItem]
     public var defaultConflictPolicy: ConflictPolicy?
+    public var resume: Bool?
 
     /// Creates a `TransferEnqueueParams`.
     public init(
         connectionId: String,
         direction: TransferDirection,
         items: [TransferEnqueueItem],
-        defaultConflictPolicy: ConflictPolicy? = .ask
+        defaultConflictPolicy: ConflictPolicy? = .ask,
+        resume: Bool? = nil
     ) {
         self.connectionId = connectionId
         self.direction = direction
         self.items = items
         self.defaultConflictPolicy = defaultConflictPolicy
+        self.resume = resume
     }
 }
 
@@ -684,13 +687,30 @@ public struct TransferControlParams: Codable, Sendable, Equatable {
     public var batchId: String
     public var itemId: String?
     public var action: TransferControlAction
+    public var connectionId: String?
 
     /// Creates a `TransferControlParams`.
-    public init(batchId: String, itemId: String? = nil, action: TransferControlAction) {
+    public init(
+        batchId: String,
+        itemId: String? = nil,
+        action: TransferControlAction,
+        connectionId: String? = nil
+    ) {
         self.batchId = batchId
         self.itemId = itemId
         self.action = action
+        self.connectionId = connectionId
     }
+}
+
+/// Removes partial data for a queue item restored without a live backend job.
+public struct TransferCleanupPartialParams: Codable, Sendable, Equatable {
+    public var connectionId: String?
+    public var hostKey: String?
+    public var direction: TransferDirection
+    public var localPath: String
+    public var remotePath: String
+    public var isDir: Bool
 }
 
 /// Request and response payload for `transfer.setRateLimit`.
@@ -868,6 +888,7 @@ public struct TransferOptionsPayload: Codable, Sendable, Equatable {
     public var mtimeToleranceSec: Int
     public var compressFolderUpload: Bool
     public var archiveFolderDownload: Bool
+    public var checkpointDir: String?
 
     /// Creates a `TransferOptionsPayload`.
     public init(
@@ -875,13 +896,15 @@ public struct TransferOptionsPayload: Codable, Sendable, Equatable {
         skipUnchanged: Bool = false,
         mtimeToleranceSec: Int = 2,
         compressFolderUpload: Bool = false,
-        archiveFolderDownload: Bool = false
+        archiveFolderDownload: Bool = false,
+        checkpointDir: String? = nil
     ) {
         self.maxConcurrentFiles = max(1, min(12, maxConcurrentFiles))
         self.skipUnchanged = skipUnchanged
         self.mtimeToleranceSec = max(0, mtimeToleranceSec)
         self.compressFolderUpload = compressFolderUpload
         self.archiveFolderDownload = archiveFolderDownload
+        self.checkpointDir = checkpointDir
     }
 }
 

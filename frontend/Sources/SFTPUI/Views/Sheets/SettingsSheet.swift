@@ -362,7 +362,7 @@ public struct SettingsSheet: View {
         let matchInAppShortcuts = matches(q, ["shortcut", "快捷键", "key", "刷新", "新建", "关闭", "删除", "地址栏", "refresh", "delete"])
         let matchSFTPBehavior = matches(q, ["double", "双击", "hidden", "隐藏", "download", "下载", "folder", "目录"])
         let matchFileAssoc = matches(q, ["association", "关联", "extension", "扩展名", "app", "打开", "yaml", "log"])
-        let matchTransferEngine = matches(q, ["compress", "archive", "打包", "压缩", "concurrent", "并发", "skip", "跳过", "unchanged", "未改", "keepalive", "保活", "ssh"])
+        let matchTransferEngine = matches(q, ["compress", "archive", "打包", "压缩", "concurrent", "并发", "skip", "跳过", "unchanged", "未改", "keepalive", "保活", "ssh", "sleep", "休眠", "awake", "唤醒", "power", "电源", "caffeine", "idle"])
         let matchRateLimit = matches(q, ["rate", "limit", "speed", "限速", "上传", "下载", "upload", "download", "bandwidth"])
         let matchDiff = matches(q, ["diff", "差异", "tolerance", "容差", "ignore", "忽略", "venv", "git"])
         let matchSessionBg = matches(q, ["session", "restore", "会话", "恢复", "background", "后台", "menu bar", "菜单栏", "tray", "图标"])
@@ -813,6 +813,24 @@ public struct SettingsSheet: View {
                     }
                 }
             }
+
+            Divider().opacity(0.45)
+
+            settingsToggleRow(
+                title: L10n.t("传输时阻止电脑休眠", "Prevent Mac from Sleeping During Transfers", lang: lang),
+                subtitle: L10n.t(
+                    "有活跃传输时阻止系统空闲休眠并禁用 App Nap（允许屏幕息屏，无法阻止合盖休眠）；全部暂停或完成后自动恢复。",
+                    "Prevents idle system sleep and App Nap while transfers are active (display may still sleep; does not override lid-close sleep). Automatically released when paused or finished.",
+                    lang: lang
+                ),
+                isOn: Binding(
+                    get: { store.preventSleepDuringTransfer },
+                    set: { newValue in
+                        store.preventSleepDuringTransfer = newValue
+                        store.persistState()
+                    }
+                )
+            )
 
             Divider().opacity(0.45)
 

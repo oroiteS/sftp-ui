@@ -202,6 +202,17 @@ public final class AppStore {
     public var archiveFolderDownload: Bool = false
     public var maxConcurrentFiles: Int = 4
     public var skipUnchangedFiles: Bool = false
+    public var preventSleepDuringTransfer = false {
+        didSet { updateSleepAssertion() }
+    }
+    public var isPreventingSleep: Bool { sleepAssertionController.isPreventingSleep }
+    let sleepAssertionController: SleepAssertionController
+    let queueStorage: TransferQueueStorage
+    @ObservationIgnored var pendingQueueSave: Task<Void, Never>?
+    @ObservationIgnored var controllingItems = Set<String>()
+    @ObservationIgnored var inFlightPreviewCount = 0 {
+        didSet { updateSleepAssertion() }
+    }
     public var sshKeepAliveIdleSec: Int = 300
 
     // MARK: - System & Diagnostics Settings
@@ -273,8 +284,14 @@ public final class AppStore {
     public init(
         coreClient: (any CoreClientProtocol)? = nil,
         storageStore: AppStorageStore = AppStorageStore(),
-        keychainStore: KeychainStore = KeychainStore()
+        keychainStore: KeychainStore = KeychainStore(),
+        queueURL: URL? = nil,
+        sleepAssertionController: SleepAssertionController = SleepAssertionController()
     ) {
+        self.sleepAssertionController = sleepAssertionController
+        self.queueStorage = TransferQueueStorage(
+            fileURL: queueURL ?? storageStore.fileURL.deletingLastPathComponent().appendingPathComponent("transfers.json")
+        )
         self.storageStore = storageStore
         self.keychainStore = keychainStore
 
@@ -308,6 +325,7 @@ public final class AppStore {
         self.archiveFolderDownload = persisted.archiveFolderDownload
         self.maxConcurrentFiles = persisted.maxConcurrentFiles
         self.skipUnchangedFiles = persisted.skipUnchangedFiles
+        self.preventSleepDuringTransfer = persisted.preventSleepDuringTransfer
         self.sshKeepAliveIdleSec = persisted.sshKeepAliveIdleSec
 
         self.restoreLastSession = persisted.restoreLastSession
@@ -330,6 +348,15 @@ public final class AppStore {
         self.tabs = [initialTab]
         self.activeTabId = initialTab.id
 
+        do {
+            self.transferStore.items = try queueStorage.load()
+        } catch {
+            self.transferStore.lastTransferError = error.localizedDescription
+        }
+        self.transferStore.onQueueChanged = { [weak self] in
+            self?.updateSleepAssertion()
+            self?.scheduleQueueSave()
+        }
         self.transferStore.onTransferCompleted = { [weak self] event in
             guard let self else { return }
             Task { @MainActor in
@@ -365,6 +392,7 @@ public final class AppStore {
 
     /// Starts the core engine, registers the event loop, syncs all backend settings, loads `~/.ssh/config`, and restores session tabs.
     public func bootstrap() async {
+        updateSleepAssertion()
         eventLoopTask?.cancel()
         engineStartupError = nil
         canSwitchToMock = false
@@ -401,7 +429,17 @@ public final class AppStore {
     public func shutdown() async {
         guard !hasCompletedShutdown else { return }
         hasCompletedShutdown = true
+        sleepAssertionController.release()
         saveCurrentSessionSnapshot()
+        if transferStore.hasInFlightTransfers {
+            let pause = Task { await pauseAllTransfers() }
+            for _ in 0..<50 {
+                if !transferStore.hasInFlightTransfers { break }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            pause.cancel()
+        }
+        saveTransferQueue()
         for tab in tabs {
             tab.cancelDiffScan()
         }
@@ -440,6 +478,7 @@ public final class AppStore {
             compressFolderUpload: compressFolderUpload,
             archiveFolderDownload: archiveFolderDownload,
             maxConcurrentFiles: maxConcurrentFiles,
+            preventSleepDuringTransfer: preventSleepDuringTransfer,
             skipUnchangedFiles: skipUnchangedFiles,
             sshKeepAliveIdleSec: sshKeepAliveIdleSec,
             restoreLastSession: restoreLastSession,
@@ -467,7 +506,26 @@ public final class AppStore {
                 guard let self else { break }
                 self.handleCoreEvent(event)
             }
+            guard let self, !self.hasCompletedShutdown, !Task.isCancelled else { return }
+            self.pauseTransfersAfterEngineExit()
         }
+    }
+
+    /// Preserve unfinished work for recovery when the engine exits without a shutdown request.
+    private func pauseTransfersAfterEngineExit() {
+        var rows = transferStore.items
+        for index in rows.indices where [.running, .queued, .waitingConflict].contains(rows[index].state) {
+            rows[index].state = .paused
+            rows[index].isRestoredFromDisk = true
+            rows[index].speedBytesPerSec = 0
+        }
+        transferStore.items = rows
+        transferStore.pendingConflicts.removeAll()
+        for tab in tabs where tab.connectionState != .disconnected {
+            tab.connectionState = .disconnected
+        }
+        updateSleepAssertion()
+        saveTransferQueue()
     }
 
     /// Dispatches a single incoming `CoreEvent`.
@@ -542,7 +600,8 @@ public final class AppStore {
             skipUnchanged: skipUnchangedFiles,
             mtimeToleranceSec: diffMtimeToleranceSec,
             compressFolderUpload: compressFolderUpload,
-            archiveFolderDownload: archiveFolderDownload
+            archiveFolderDownload: archiveFolderDownload,
+            checkpointDir: queueStorage.checkpointDirectory.path
         )
         _ = try? await coreClient.setTransferOptions(payload)
     }
@@ -926,7 +985,7 @@ public final class AppStore {
     }
 
     /// Resolves a `hostKey` (`config:...` or `saved:...`) and connects the target tab.
-    private func connectByHostKey(_ hostKey: String, inTab tab: WorkspaceTabState, initialRemotePath: String?) async {
+    func connectByHostKey(_ hostKey: String, inTab tab: WorkspaceTabState, initialRemotePath: String?) async {
         if hostKey.hasPrefix("config:") {
             let alias = String(hostKey.dropFirst("config:".count))
             if let cfg = sshConfigHosts.first(where: { $0.alias == alias }) {
@@ -1085,6 +1144,8 @@ public final class AppStore {
     /// Opens a remote file with a matching custom extension app association or falls back to the macOS default app (download-only preview, no sync-back watcher).
     public func openRemoteWithDefaultApp(_ entry: FileEntry, in tab: WorkspaceTabState) async {
         guard !entry.isDir, let connId = tab.connectionId else { return }
+        inFlightPreviewCount += 1
+        defer { inFlightPreviewCount -= 1 }
         let cacheDir = previewCacheDirectory(for: tab.hostKey ?? "remote")
         do {
             let result = try await coreClient.downloadPreview(
@@ -1182,6 +1243,8 @@ public final class AppStore {
             )
         }
         guard !items.isEmpty else { return }
+        let hostKey = tab.hostKey
+        let hostDisplayName = tab.hostDisplayName
         do {
             let result = try await coreClient.enqueueTransfer(
                 TransferEnqueueParams(
@@ -1191,7 +1254,10 @@ public final class AppStore {
                     defaultConflictPolicy: policy
                 )
             )
-            transferStore.recordEnqueuedBatch(result: result, connectionId: connId, direction: .upload)
+            transferStore.recordEnqueuedBatch(
+                result: result, connectionId: connId, direction: .upload,
+                hostKey: hostKey, hostDisplayName: hostDisplayName, policy: policy
+            )
         } catch {
             tab.remoteError = error.localizedDescription
         }
@@ -1213,6 +1279,8 @@ public final class AppStore {
             )
         }
         guard !items.isEmpty else { return }
+        let hostKey = tab.hostKey
+        let hostDisplayName = tab.hostDisplayName
         do {
             let result = try await coreClient.enqueueTransfer(
                 TransferEnqueueParams(
@@ -1222,7 +1290,10 @@ public final class AppStore {
                     defaultConflictPolicy: policy
                 )
             )
-            transferStore.recordEnqueuedBatch(result: result, connectionId: connId, direction: .download)
+            transferStore.recordEnqueuedBatch(
+                result: result, connectionId: connId, direction: .download,
+                hostKey: hostKey, hostDisplayName: hostDisplayName, policy: policy
+            )
         } catch {
             tab.remoteError = error.localizedDescription
         }
@@ -1235,6 +1306,8 @@ public final class AppStore {
         connectionId: String
     ) async throws {
         if !entry.isDir {
+            inFlightPreviewCount += 1
+            defer { inFlightPreviewCount -= 1 }
             let cacheDir = destinationURL.deletingLastPathComponent().path
             let preview = try await coreClient.downloadPreview(
                 TransferDownloadPreviewParams(
@@ -1265,7 +1338,11 @@ public final class AppStore {
                     defaultConflictPolicy: .overwrite
                 )
             )
-            transferStore.recordEnqueuedBatch(result: result, connectionId: connectionId, direction: .download)
+            let tab = tabs.first { $0.connectionId == connectionId }
+            transferStore.recordEnqueuedBatch(
+                result: result, connectionId: connectionId, direction: .download,
+                hostKey: tab?.hostKey, hostDisplayName: tab?.hostDisplayName, policy: .overwrite
+            )
         }
     }
 
@@ -1434,6 +1511,8 @@ public final class AppStore {
             return
         }
 
+        let hostKey = tab.hostKey
+        let hostDisplayName = tab.hostDisplayName
         do {
             let batch = try await coreClient.enqueueTransfer(
                 TransferEnqueueParams(
@@ -1443,7 +1522,10 @@ public final class AppStore {
                     defaultConflictPolicy: .ask
                 )
             )
-            transferStore.recordEnqueuedBatch(result: batch, connectionId: connId, direction: direction)
+            transferStore.recordEnqueuedBatch(
+                result: batch, connectionId: connId, direction: direction,
+                hostKey: hostKey, hostDisplayName: hostDisplayName, policy: .ask
+            )
             showToast("Queued \(enqueueItems.count) item(s) to \(direction == .upload ? "Push" : "Pull")")
         } catch {
             tab.diffError = error.localizedDescription
@@ -1624,6 +1706,8 @@ public final class AppStore {
 
         for (tab, snap) in zip(restoredTabs, snapshots) {
             if let hostKey = snap.hostKey, !hostKey.isEmpty {
+                // Leave hosts with restored transfers dormant until the user requests a connection.
+                if transferStore.items.contains(where: { $0.isRestoredFromDisk && $0.hostKey == hostKey }) { continue }
                 await connectByHostKey(hostKey, inTab: tab, initialRemotePath: snap.remotePath)
             }
         }
@@ -1849,6 +1933,7 @@ public final class AppStore {
 
     /// Tears down global hotkey and menu bar integrations prior to application exit.
     public func teardownSystemIntegrations() {
+        sleepAssertionController.release()
         GlobalHotKeyManager.shared.shutdown()
         menuBarController.removeStatusItem()
     }

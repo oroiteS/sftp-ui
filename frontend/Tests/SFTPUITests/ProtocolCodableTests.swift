@@ -334,3 +334,28 @@ struct ProtocolCodableTests {
         #expect(clearRes.removedCount == 3)
     }
 }
+
+extension ProtocolCodableTests {
+    /// Checks optional fields on new payloads and the absence of those fields on older requests.
+    @Test
+    func transferResumePayloads() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        let old = try decoder.decode(TransferControlParams.self, from: Data(#"{"batchId":"b","action":"pause"}"#.utf8))
+        #expect(old.connectionId == nil)
+        let control = TransferControlParams(batchId: "b", itemId: "i", action: .resume, connectionId: "new")
+        #expect(try decoder.decode(TransferControlParams.self, from: encoder.encode(control)) == control)
+        var enqueue = try decoder.decode(TransferEnqueueParams.self, from: Data(
+            #"{"connectionId":"c","direction":"upload","items":[{"localPath":"/a","remotePath":"/b","isDir":false}]}"#.utf8
+        ))
+        #expect(enqueue.resume == nil)
+        enqueue.resume = true
+        #expect(try decoder.decode(TransferEnqueueParams.self, from: encoder.encode(enqueue)) == enqueue)
+        let options = TransferOptionsPayload(checkpointDir: "/tmp/checkpoints")
+        #expect(try decoder.decode(TransferOptionsPayload.self, from: encoder.encode(options)) == options)
+        let cleanup = TransferCleanupPartialParams(
+            connectionId: nil, hostKey: "config:prod-web", direction: .download, localPath: "/a", remotePath: "/b", isDir: true
+        )
+        #expect(try decoder.decode(TransferCleanupPartialParams.self, from: encoder.encode(cleanup)) == cleanup)
+    }
+}

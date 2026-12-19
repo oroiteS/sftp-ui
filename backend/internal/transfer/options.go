@@ -7,11 +7,12 @@ import (
 )
 
 type engineOptions struct {
-	MaxConcurrentFiles    int   `json:"maxConcurrentFiles"`
-	SkipUnchanged         bool  `json:"skipUnchanged"`
-	MtimeToleranceSec     int64 `json:"mtimeToleranceSec"`
-	CompressFolderUpload  bool  `json:"compressFolderUpload"`
-	ArchiveFolderDownload bool  `json:"archiveFolderDownload"`
+	CheckpointDir         string `json:"checkpointDir,omitempty"`
+	MaxConcurrentFiles    int    `json:"maxConcurrentFiles"`
+	SkipUnchanged         bool   `json:"skipUnchanged"`
+	MtimeToleranceSec     int64  `json:"mtimeToleranceSec"`
+	CompressFolderUpload  bool   `json:"compressFolderUpload"`
+	ArchiveFolderDownload bool   `json:"archiveFolderDownload"`
 }
 
 // setOptions updates future scheduling and metadata decisions for all running batches.

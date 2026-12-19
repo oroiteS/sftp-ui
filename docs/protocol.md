@@ -409,11 +409,17 @@
       "isDir": false
     }
   ],
-  "defaultConflictPolicy": "ask"
+  "defaultConflictPolicy": "ask",
+  "resume": false
 }
 ```
 
 - `direction` 枚举：`"upload"` | `"download"`。
+- 可选布尔值 `resume` 默认为 `false`。新任务按原冲突策略处理，从零写入暂存文件。恢复未完成任务时传 `true`，保留原路径和冲突策略，使用本次响应的新 `batchId` 和 `itemId` 接收事件。
+- 恢复时校验主机、方向、路径、源大小和秒级修改时间，时间差不得超过 `mtimeToleranceSec`。暂存文件缺失、为空、过大或检查点无效时从零传输。下载沿用连续的本地字节。
+- 上传按最多 2 MiB 分段，每段最多并发写入 64 个 32 KiB 数据包。当前段全部确认后才发送下一段，无需逐段写入检查点。正常暂停且远端长度匹配安全偏移时从该偏移继续。否则以远端长度为准，若有已知安全偏移则取两者较小值，再回退 2 MiB，最低为零。
+- 恢复目录走递归 SFTP。子文件发布后，检查点标记 `published: true` 并清空 `partPath`。仅本任务已发布且源与目标大小相同、修改时间在容差内的子文件自动计入已完成字节。其余文件按各自断点、`skipUnchanged` 和冲突策略处理。顶层目录完成后统一清除检查点。进度事件中的已传字节包含复用的字节，速率只计算本轮新增字节。
+- 「防休眠中」由前端根据实际持有的系统活动断言显示。开启防休眠后，排队或运行中的任务以及正在进行的直接下载会持有断言。引擎事件流意外结束时，前端将排队、运行和等待冲突的任务保存为可恢复的暂停项并释放断言。
 - `defaultConflictPolicy` 枚举（可选，默认 `"ask"`）：`"ask"` | `"overwrite"` | `"skip"` | `"keep_both"`。
 - `result`:
 
@@ -462,6 +468,29 @@
 - `action` 枚举：`"pause"` | `"resume"` | `"cancel"` | `"retry"`（`itemId` 为空时对整个 `batchId` 生效）。
 - `result`: `{"ok": true}`
 
+`pause` 等待当前尝试关闭文件、释放并发槽位与目标锁，保留暂存文件及检查点。传输失败和进程退出也会保留未完成数据。`resume` 可继续 `paused` 和 `failed` 项。`cancel` 会清理未完成数据，包括已暂停或失败的任务。取消后再 `retry` 从头传输。
+
+重连后可向 `resume` 或 `retry` 传入可选字符串 `connectionId`。后端验证活跃连接及原端点，仅更新选中的任务。清理暂停或失败的上传时也可提供新连接。
+
+```json
+{"batchId": "batch-1", "itemId": "item-1", "action": "resume", "connectionId": "conn-2"}
+```
+
+#### `transfer.cleanupPartial`
+
+取消从磁盘恢复、尚未在当前进程注册的任务。传入原始方向、两端绝对路径和 `isDir`。下载可离线清理，传入原 `hostKey` 以定位检查点。上传需提供当前主机的有效 `connectionId`。只删除与该任务匹配的暂存数据，保留已发布的文件。成功返回 `{"ok": true}`。
+
+```json
+{
+  "connectionId": "conn-2",
+  "hostKey": "config:prod-web",
+  "direction": "upload",
+  "localPath": "/Users/syn/Desktop/app.zip",
+  "remotePath": "/var/www/app.zip",
+  "isDir": false
+}
+```
+
 #### `transfer.setRateLimit`
 
 实时设置全局上传与下载限速，立即作用于所有进行中及后续传输任务。
@@ -481,11 +510,13 @@
   "skipUnchanged": false,
   "mtimeToleranceSec": 2,
   "compressFolderUpload": false,
-  "archiveFolderDownload": false
+  "archiveFolderDownload": false,
+  "checkpointDir": "/Users/syn/Library/Application Support/SFTPUI/transfer-checkpoints"
 }
 ```
 
 - 字段说明：
+  - 可选字符串 `checkpointDir` 指定新任务的本地检查点目录。省略或为空时使用进程内存。设置目录后，后端原子写入 JSON，发布或取消后删除记录。远端只保存数据暂存文件。
   - `maxConcurrentFiles`：单任务文件并发数（范围 `1` ~ `12`，默认 `4`）。
   - `skipUnchanged`：当目标文件已存在且大小一致、修改时间差不超过 `mtimeToleranceSec` 秒时，直接跳过该文件（状态置为 `skipped`），不触发冲突弹窗。
   - `mtimeToleranceSec`：跳过未改文件的时间容差（秒，默认 `2`）。

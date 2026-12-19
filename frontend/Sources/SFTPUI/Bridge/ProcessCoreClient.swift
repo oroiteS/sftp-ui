@@ -34,7 +34,8 @@ public actor ProcessCoreClient: CoreClientProtocol {
 
     private var process: Process?
     private var stdinHandle: FileHandle?
-    private var stdoutHandle: FileHandle?
+    private var stdoutConsumer: Task<Void, Never>?
+    private var stdoutContinuation: AsyncStream<Data>.Continuation?
     private var stderrHandle: FileHandle?
     private var requestCounter: UInt64 = 0
     private var pendingRequests: [String: CheckedContinuation<Data, Error>] = [:]
@@ -160,7 +161,6 @@ public actor ProcessCoreClient: CoreClientProtocol {
 
         self.process = proc
         self.stdinHandle = stdinPipe.fileHandleForWriting
-        self.stdoutHandle = stdoutPipe.fileHandleForReading
         self.stderrHandle = stderrPipe.fileHandleForReading
         self.isShutDown = false
 
@@ -179,12 +179,16 @@ public actor ProcessCoreClient: CoreClientProtocol {
         stdinHandle = nil
 
         if let proc = process, proc.isRunning {
-            try? await Task.sleep(for: .milliseconds(200))
+            for _ in 0..<44 where proc.isRunning {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
             if proc.isRunning {
                 proc.terminate()
             }
         }
         process = nil
+        stdoutConsumer?.cancel()
+        stdoutContinuation?.finish()
         failAllPending(with: CoreError.internalError("Core engine shut down."))
         eventContinuation.finish()
     }
@@ -299,6 +303,11 @@ public actor ProcessCoreClient: CoreClientProtocol {
         try await call(method: "transfer.control", params: params)
     }
 
+    /// Sends `transfer.cleanupPartial`.
+    public func cleanupPartial(_ params: TransferCleanupPartialParams) async throws -> OKResult {
+        try await call(method: "transfer.cleanupPartial", params: params)
+    }
+
     /// Sends `transfer.setRateLimit`.
     public func setRateLimit(_ params: TransferRateLimitPayload) async throws -> TransferRateLimitPayload {
         try await call(method: "transfer.setRateLimit", params: params)
@@ -410,10 +419,18 @@ public actor ProcessCoreClient: CoreClientProtocol {
         }
     }
 
-    /// Spawns a background reader queue that splits stdout NDJSON lines and dispatches them to the actor.
-    private nonisolated func startStdoutReader(handle: FileHandle) {
+    /// Splits stdout on the reader queue and delivers complete frames to one consumer in wire order.
+    private func startStdoutReader(handle: FileHandle) {
+        let (stream, continuation) = AsyncStream.makeStream(of: Data.self)
+        stdoutContinuation = continuation
+        stdoutConsumer = Task { [weak self] in
+            for await line in stream {
+                await self?.handleIncomingLine(line)
+            }
+        }
         let queue = DispatchQueue(label: "com.sftpui.core.stdout", qos: .userInitiated)
-        queue.async { [weak self] in
+        queue.async {
+            defer { continuation.finish() }
             var buffer = Data()
             while true {
                 let chunk = handle.availableData
@@ -425,9 +442,7 @@ public actor ProcessCoreClient: CoreClientProtocol {
                     let line = Data(buffer[..<newlineIndex])
                     buffer.removeSubrange(...newlineIndex)
                     if line.isEmpty { continue }
-                    Task { [weak self] in
-                        await self?.handleIncomingLine(line)
-                    }
+                    continuation.yield(line)
                 }
             }
         }
@@ -473,14 +488,16 @@ public actor ProcessCoreClient: CoreClientProtocol {
         }
     }
 
-    /// Handles unexpected termination of `sftp-core` by failing any pending continuations.
-    private func handleProcessTermination(exitCode: Int32) {
+    /// Drains the last stdout frames before failing pending requests and ending the event stream.
+    private func handleProcessTermination(exitCode: Int32) async {
+        await stdoutConsumer?.value
         guard !isShutDown else { return }
         failAllPending(
             with: CoreError.internalError(
                 "`sftp-core` exited unexpectedly (status \(exitCode))."
             )
         )
+        eventContinuation.finish()
     }
 
     /// Fails all currently awaiting RPC continuations with the supplied error.

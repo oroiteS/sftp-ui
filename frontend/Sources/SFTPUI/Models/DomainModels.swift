@@ -526,6 +526,7 @@ public struct PersistedAppState: Codable, Sendable, Equatable {
     public var compressFolderUpload: Bool
     public var archiveFolderDownload: Bool
     public var maxConcurrentFiles: Int
+    public var preventSleepDuringTransfer: Bool
     public var skipUnchangedFiles: Bool
     public var sshKeepAliveIdleSec: Int
 
@@ -578,6 +579,7 @@ public struct PersistedAppState: Codable, Sendable, Equatable {
         compressFolderUpload: Bool = false,
         archiveFolderDownload: Bool = false,
         maxConcurrentFiles: Int = 4,
+        preventSleepDuringTransfer: Bool = false,
         skipUnchangedFiles: Bool = false,
         sshKeepAliveIdleSec: Int = 300,
         restoreLastSession: Bool = true,
@@ -613,6 +615,7 @@ public struct PersistedAppState: Codable, Sendable, Equatable {
         self.compressFolderUpload = compressFolderUpload
         self.archiveFolderDownload = archiveFolderDownload
         self.maxConcurrentFiles = maxConcurrentFiles
+        self.preventSleepDuringTransfer = preventSleepDuringTransfer
         self.skipUnchangedFiles = skipUnchangedFiles
         self.sshKeepAliveIdleSec = sshKeepAliveIdleSec
         self.restoreLastSession = restoreLastSession
@@ -630,7 +633,7 @@ public struct PersistedAppState: Codable, Sendable, Equatable {
         case showRecentHosts, selectBeforeConnect, recentHosts
         case showTabNumberBadges, customShortcuts, globalHotkeyEnabled, globalHotkey
         case remoteDoubleClickAction, defaultDownloadDir, fileAssociations
-        case compressFolderUpload, archiveFolderDownload, maxConcurrentFiles, skipUnchangedFiles, sshKeepAliveIdleSec
+        case compressFolderUpload, archiveFolderDownload, maxConcurrentFiles, skipUnchangedFiles, preventSleepDuringTransfer, sshKeepAliveIdleSec
         case restoreLastSession, savedSessionTabs, keepRunningInBackground, showMenuBarIcon
         case customPreviewCacheDir, diagnosticsEnabled, diagnosticsLogDir
     }
@@ -666,6 +669,7 @@ public struct PersistedAppState: Codable, Sendable, Equatable {
         self.compressFolderUpload = try c.decodeIfPresent(Bool.self, forKey: .compressFolderUpload) ?? false
         self.archiveFolderDownload = try c.decodeIfPresent(Bool.self, forKey: .archiveFolderDownload) ?? false
         self.maxConcurrentFiles = max(1, min(12, try c.decodeIfPresent(Int.self, forKey: .maxConcurrentFiles) ?? 4))
+        self.preventSleepDuringTransfer = try c.decodeIfPresent(Bool.self, forKey: .preventSleepDuringTransfer) ?? false
         self.skipUnchangedFiles = try c.decodeIfPresent(Bool.self, forKey: .skipUnchangedFiles) ?? false
         self.sshKeepAliveIdleSec = max(0, min(3600, try c.decodeIfPresent(Int.self, forKey: .sshKeepAliveIdleSec) ?? 300))
 
